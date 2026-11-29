@@ -19,9 +19,7 @@ dist/
 .env.*
 !.env.example
 
-# OS / editors
-.DS_Store
-Thumbs.db
-.idea/
-.vscode/
-.vs/
+# Backups / DB dumps (never tracked)
+backups/
+*.dump
+*.sql.gz
