@@ -107,6 +107,18 @@ _SCRATCH_PREFIX = "p1db02_iso_"
 _DOMAIN_TABLES = frozenset(
     {"brands", "stores", "store_aliases", "sources", "source_links", "source_evidence"}
 )
+# P2-STORE-05 governance/storage tables (alembic revision 003), tracked so the
+# isolated round-trip can assert the released head includes them and a 001
+# downgrade does not.
+_GOVERNANCE_TABLES = frozenset(
+    {
+        "data_providers",
+        "data_usage_policies",
+        "data_usage_policy_purposes",
+        "provider_place_refs",
+        "place_observations",
+    }
+)
 _PROBE_TABLE = "p1db02_migration_probe"
 _DEV_LIKE_URL = "postgresql+psycopg://4ddalla:fake-pw@127.0.0.1:5432/4ddalla"
 
@@ -397,11 +409,14 @@ def _drop_scratch(maintenance_engine, scratch: str) -> None:
 
 def _isolated_schema_state(
     database_url: str,
-) -> tuple[bool, frozenset[str], str | None]:
-    """Read (probe present, domain tables present, alembic revision) from target.
+) -> tuple[bool, frozenset[str], str | None, frozenset[str]]:
+    """Read (probe present, domain tables present, alembic revision, governance
+    tables present) from target.
 
     Read-only introspection of one database; the caller decides which state is
-    acceptable at each phase of the isolated round-trip.
+    acceptable at each phase of the isolated round-trip. Governance tables are
+    the P2-STORE-05 revision-003 set (tracked separately from the P1-DATA-01
+    domain set).
     """
     engine = create_db_engine(database_url)
     try:
@@ -416,7 +431,8 @@ def _isolated_schema_state(
     finally:
         engine.dispose()
     domain = frozenset(name for name in _DOMAIN_TABLES if name in names)
-    return _PROBE_TABLE in names, domain, revision
+    governance = frozenset(name for name in _GOVERNANCE_TABLES if name in names)
+    return _PROBE_TABLE in names, domain, revision, governance
 
 
 def _enable_postgis(engine) -> None:
@@ -617,12 +633,12 @@ def _assert_geography_roundtrip(database_url: str) -> None:
 
 
 def _assert_orm_schema_matches(database_url: str) -> None:
-    """ORM metadata for the domain tables is a subset of the live schema."""
+    """ORM metadata for the domain + governance tables is a subset of the live schema."""
     engine = create_db_engine(database_url)
     try:
         inspector = inspect(engine)
-        assert _DOMAIN_TABLES <= set(inspector.get_table_names())
-        for name in _DOMAIN_TABLES:
+        assert _DOMAIN_TABLES | _GOVERNANCE_TABLES <= set(inspector.get_table_names())
+        for name in _DOMAIN_TABLES | _GOVERNANCE_TABLES:
             model = Base.metadata.tables[name]
             live_columns = {column["name"] for column in inspector.get_columns(name)}
             assert set(model.columns.keys()) <= live_columns, name
@@ -636,10 +652,10 @@ def _isolated_roundtrip(database_url: str, monkeypatch: pytest.MonkeyPatch) -> s
     """Run the released chain in phases: 001 -> head -> 001 -> head.
 
     Scratch schema state is asserted at each phase: 001 must show the
-    verification probe; head must show it dropped with the six domain tables;
-    the 001 downgrade must remove the domain tables and restore the probe shape
-    (schema only -- rows are not recovered); the final head must be the released
-    state again. The configured database is used only as the loopback server
+    verification probe; head must show it dropped with the six domain tables
+    plus the 003 governance/storage tables; the 001 downgrade must remove the
+    domain tables and restore the probe shape (schema only -- rows are not
+    recovered); the final head must be the released state again. The configured database is used only as the loopback server
     anchor; the anchor and scratch connections are each verified to have landed
     on the intended database. A live pre-flight verifies the server identity,
     the loopback-or-metadata-confirmed peer, and the CREATE/DROP privilege of
@@ -678,16 +694,29 @@ def _isolated_roundtrip(database_url: str, monkeypatch: pytest.MonkeyPatch) -> s
         assert get_database_url().endswith(f"/{scratch}")
         config = Config(str(PROJECT_ROOT / "alembic.ini"))
         # phased verification against the released chain: 001 creates the
-        # verification probe; 002 drops it and creates the domain tables; the
-        # 001 downgrade restores the probe shape (schema only, no row recovery)
+        # verification probe; 002 drops it and creates the six domain tables;
+        # 003 (P2-STORE-05) adds the governance/storage tables; the 001
+        # downgrade restores the probe shape (schema only, no row recovery)
         command.upgrade(config, "001")
-        assert _isolated_schema_state(target_url) == (True, frozenset(), "001")
+        state = _isolated_schema_state(target_url)
+        assert state == (True, frozenset(), "001", frozenset())
         command.upgrade(config, "head")
-        assert _isolated_schema_state(target_url) == (False, _DOMAIN_TABLES, "002")
+        state = _isolated_schema_state(target_url)
+        assert state == (False, _DOMAIN_TABLES, "003", _GOVERNANCE_TABLES)
         command.downgrade(config, "001")
-        assert _isolated_schema_state(target_url) == (True, frozenset(), "001")
+        assert _isolated_schema_state(target_url) == (
+            True,
+            frozenset(),
+            "001",
+            frozenset(),
+        )
         command.upgrade(config, "head")
-        assert _isolated_schema_state(target_url) == (False, _DOMAIN_TABLES, "002")
+        assert _isolated_schema_state(target_url) == (
+            False,
+            _DOMAIN_TABLES,
+            "003",
+            _GOVERNANCE_TABLES,
+        )
         _assert_constraints_enforced(target_url)
         _assert_geography_roundtrip(target_url)
         _assert_single_location_gist_index(target_url)

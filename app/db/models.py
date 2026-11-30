@@ -1,14 +1,19 @@
-"""SQLAlchemy 2.x ORM models for the P1-DATA-01 first domain set.
+"""SQLAlchemy 2.x ORM models for the 4 DDALLA domain layer.
 
-Tables (see ``Docs/P1-DATA-01-physical-draft.md`` for the design mapping and
-``alembic`` revision ``002`` for the DDL): ``brands``, ``stores``,
-``store_aliases``, ``sources``, ``source_links``, ``source_evidence``.
+Tables:
+
+- P1-DATA-01 first domain set (``alembic`` revision ``002``):
+  ``brands``, ``stores``, ``store_aliases``, ``sources``, ``source_links``,
+  ``source_evidence`` — see ``Docs/P1-DATA-01-physical-draft.md``.
+- P2-STORE-05 place-provider/storage foundation (``alembic`` revision ``003``):
+  ``data_providers``, ``data_usage_policies`` +
+  ``data_usage_policy_purposes``, ``provider_place_refs``, ``place_observations``.
 
 Physical decisions follow ``Docs/DATA_MODEL.md``; values the documents leave
-open -- channel/category/operational taxonomies, alias duplicate policy, URL
-normalization, evidence/alias value sets -- are deliberately unconstrained here
-and listed as follow-ups instead of being invented. The models target the
-PostgreSQL + PostGIS stack (ADR-004).
+open -- channel/category/operational taxonomies, policy purpose states,
+address representation, source-reference format -- are deliberately
+unconstrained/documented here as follow-ups instead of being invented. The
+models target the PostgreSQL + PostGIS stack (ADR-004).
 """
 
 from __future__ import annotations
@@ -25,6 +30,11 @@ from .base import Base
 
 __all__ = [
     "Brand",
+    "DataSource",
+    "DataSourcePolicy",
+    "DataSourcePolicyPurpose",
+    "PlaceObservation",
+    "ProviderPlaceRef",
     "Source",
     "SourceEvidence",
     "SourceLink",
@@ -227,4 +237,248 @@ class SourceEvidence(Base):
         nullable=False,
         server_default=sa.func.now(),
         onupdate=sa.func.now(),
+    )
+
+
+class DataSource(Base):
+    """A place-data provider whose terms still have to be evidenced.
+
+    ``provider_id`` is the internal key; ``provider_code`` is a stable,
+    provider-issued/designated code (kept separate from the external place IDs
+    held in ``provider_place_refs``). Status is a registration lifecycle
+    state, not a rights verdict.
+    """
+
+    __tablename__ = "data_providers"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        PGUUID(as_uuid=True), primary_key=True, default=_uuid4
+    )
+    provider_code: Mapped[str] = mapped_column(sa.Text(), nullable=False, index=True)
+    name: Mapped[str] = mapped_column(sa.Text(), nullable=False)
+    status: Mapped[str] = mapped_column(sa.Text(), nullable=False, index=True)
+    endpoint_base: Mapped[str | None] = mapped_column(sa.Text(), nullable=True)
+    contract_version: Mapped[str | None] = mapped_column(sa.Text(), nullable=True)
+    docs_checked_at: Mapped[datetime.datetime | None] = mapped_column(
+        sa.DateTime(timezone=True), nullable=True
+    )
+    created_at: Mapped[datetime.datetime] = mapped_column(
+        sa.DateTime(timezone=True), nullable=False, server_default=sa.func.now()
+    )
+    updated_at: Mapped[datetime.datetime] = mapped_column(
+        sa.DateTime(timezone=True),
+        nullable=False,
+        server_default=sa.func.now(),
+        onupdate=sa.func.now(),
+    )
+
+    __table_args__ = (
+        sa.CheckConstraint(
+            "status IN ('ACTIVE','INACTIVE','RETIRED')",
+            name="ck_data_providers_status",
+        ),
+    )
+
+
+class DataSourcePolicy(Base):
+    """Versioned, evidence-bearing usage policy for a data source/dataset.
+
+    ``basis_url`` and ``checked_at`` are mandatory: a policy without an
+    identified basis cannot support a storage decision. ``allow`` states live
+    in ``data_usage_policy_purposes`` (per purpose, default deny: a purpose
+    with no row is not allowed). ``effective_from``/``effective_to`` and
+    ``retention`` implement 적용 기간·보존 조건; ``dataset_identifier`` NULL
+    means a provider-wide policy.
+    """
+
+    __tablename__ = "data_usage_policies"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        PGUUID(as_uuid=True), primary_key=True, default=_uuid4
+    )
+    provider_id: Mapped[uuid.UUID] = mapped_column(
+        PGUUID(as_uuid=True),
+        sa.ForeignKey("data_providers.id", ondelete="RESTRICT"),
+        nullable=False,
+        index=True,
+    )
+    dataset_identifier: Mapped[str | None] = mapped_column(sa.Text(), nullable=True)
+    policy_version: Mapped[int] = mapped_column(sa.Integer(), nullable=False)
+    basis_url: Mapped[str] = mapped_column(sa.Text(), nullable=False)
+    checked_at: Mapped[datetime.datetime] = mapped_column(
+        sa.DateTime(timezone=True), nullable=False
+    )
+    effective_from: Mapped[datetime.datetime | None] = mapped_column(
+        sa.DateTime(timezone=True), nullable=True
+    )
+    effective_to: Mapped[datetime.datetime | None] = mapped_column(
+        sa.DateTime(timezone=True), nullable=True
+    )
+    retention: Mapped[str | None] = mapped_column(sa.Text(), nullable=True)
+    created_at: Mapped[datetime.datetime] = mapped_column(
+        sa.DateTime(timezone=True), nullable=False, server_default=sa.func.now()
+    )
+    updated_at: Mapped[datetime.datetime] = mapped_column(
+        sa.DateTime(timezone=True),
+        nullable=False,
+        server_default=sa.func.now(),
+        onupdate=sa.func.now(),
+    )
+
+    __table_args__ = (
+        sa.UniqueConstraint(
+            "provider_id",
+            "dataset_identifier",
+            "policy_version",
+            name="uq_data_usage_policies_provider_dataset_version",
+        ),
+        sa.CheckConstraint(
+            "policy_version >= 1", name="ck_data_usage_policies_version"
+        ),
+        sa.CheckConstraint(
+            "effective_to IS NULL OR effective_from IS NULL OR effective_to > effective_from",
+            name="ck_data_usage_policies_effective_range",
+        ),
+    )
+
+
+class DataSourcePolicyPurpose(Base):
+    """One purpose's decision within a policy version (normalized; no
+    per-purpose free text masquerading as a verdict)."""
+
+    __tablename__ = "data_usage_policy_purposes"
+
+    policy_id: Mapped[uuid.UUID] = mapped_column(
+        PGUUID(as_uuid=True),
+        sa.ForeignKey("data_usage_policies.id", ondelete="RESTRICT"),
+        primary_key=True,
+    )
+    purpose: Mapped[str] = mapped_column(sa.Text(), nullable=False)
+    allowed: Mapped[bool] = mapped_column(sa.Boolean(), nullable=False)
+    note: Mapped[str | None] = mapped_column(sa.Text(), nullable=True)
+
+    __table_args__ = (
+        sa.UniqueConstraint(
+            "policy_id", "purpose", name="uq_policy_purposes_policy_purpose"
+        ),
+    )
+
+
+class ProviderPlaceRef(Base):
+    """External place ID of one provider <-> internal ``stores.id``.
+
+    ``external_id`` stays external: it is never an internal key and carries no
+    identity semantics beyond linking this provider's record to our store.
+    UNIQUE(provider_id, external_id) per DATA_MODEL §4.
+    """
+
+    __tablename__ = "provider_place_refs"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        PGUUID(as_uuid=True), primary_key=True, default=_uuid4
+    )
+    provider_id: Mapped[uuid.UUID] = mapped_column(  # type: ignore[assignment]
+        PGUUID(as_uuid=True),
+        sa.ForeignKey("data_providers.id", ondelete="RESTRICT"),
+        nullable=False,
+        index=True,
+    )
+    external_id: Mapped[str] = mapped_column(sa.Text(), nullable=False, index=True)
+    store_id: Mapped[uuid.UUID] = mapped_column(
+        PGUUID(as_uuid=True),
+        sa.ForeignKey("stores.id", ondelete="RESTRICT"),
+        nullable=False,
+        index=True,
+    )
+    first_seen_at: Mapped[datetime.datetime] = mapped_column(
+        sa.DateTime(timezone=True), nullable=False
+    )
+    last_seen_at: Mapped[datetime.datetime] = mapped_column(
+        sa.DateTime(timezone=True), nullable=False
+    )
+    created_at: Mapped[datetime.datetime] = mapped_column(
+        sa.DateTime(timezone=True), nullable=False, server_default=sa.func.now()
+    )
+    updated_at: Mapped[datetime.datetime] = mapped_column(
+        sa.DateTime(timezone=True),
+        nullable=False,
+        server_default=sa.func.now(),
+        onupdate=sa.func.now(),
+    )
+
+    __table_args__ = (
+        sa.UniqueConstraint(
+            "provider_id",
+            "external_id",
+            name="uq_provider_place_refs_provider_external",
+        ),
+        sa.CheckConstraint(
+            "last_seen_at IS NULL OR first_seen_at IS NULL OR last_seen_at >= first_seen_at",
+            name="ck_provider_place_refs_seen_range",
+        ),
+    )
+
+
+class PlaceObservation(Base):
+    """One provider batch's observed values for one provider place ref.
+
+    Stores ``collected_at`` (when we collected) separately from
+    ``provider_stated_at`` (the provider's own as-of/기준일, when it supplies
+    one). Reproducing the same batch is a no-op because of the
+    (batch, ref) unique key; content changes across batches are separate rows
+    (관리가 정책으로 결정되기 전 기본 보존). ``policy_id`` pins the policy
+    version that allowed taking the observation. Values are nullable: an
+    observation is valid without the provider having supplied every field.
+    """
+
+    __tablename__ = "place_observations"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        PGUUID(as_uuid=True), primary_key=True, default=_uuid4
+    )
+    ref_id: Mapped[uuid.UUID] = mapped_column(
+        PGUUID(as_uuid=True),
+        sa.ForeignKey("provider_place_refs.id", ondelete="RESTRICT"),
+        nullable=False,
+        index=True,
+    )
+    batch_id: Mapped[str] = mapped_column(sa.Text(), nullable=False, index=True)
+    source: Mapped[str] = mapped_column(sa.Text(), nullable=False)
+    policy_id: Mapped[uuid.UUID] = mapped_column(
+        PGUUID(as_uuid=True),
+        sa.ForeignKey("data_usage_policies.id", ondelete="RESTRICT"),
+        nullable=False,
+        index=True,
+    )
+    collected_at: Mapped[datetime.datetime] = mapped_column(
+        sa.DateTime(timezone=True), nullable=False
+    )
+    provider_stated_at: Mapped[datetime.datetime | None] = mapped_column(
+        sa.DateTime(timezone=True), nullable=True
+    )
+    display_name: Mapped[str | None] = mapped_column(sa.Text(), nullable=True)
+    address: Mapped[str | None] = mapped_column(sa.Text(), nullable=True)
+    category: Mapped[str | None] = mapped_column(sa.Text(), nullable=True)
+    latitude: Mapped[float | None] = mapped_column(sa.Float(), nullable=True)
+    longitude: Mapped[float | None] = mapped_column(sa.Float(), nullable=True)
+    source_reference: Mapped[str | None] = mapped_column(sa.Text(), nullable=True)
+    created_at: Mapped[datetime.datetime] = mapped_column(
+        sa.DateTime(timezone=True), nullable=False, server_default=sa.func.now()
+    )
+    updated_at: Mapped[datetime.datetime] = mapped_column(
+        sa.DateTime(timezone=True),
+        nullable=False,
+        server_default=sa.func.now(),
+        onupdate=sa.func.now(),
+    )
+
+    __table_args__ = (
+        sa.UniqueConstraint(
+            "batch_id", "ref_id", name="uq_place_observations_batch_ref"
+        ),
+        sa.CheckConstraint(
+            "(latitude IS NULL OR longitude IS NULL)"
+            " OR (latitude BETWEEN -90 AND 90 AND longitude BETWEEN -180 AND 180)",
+            name="ck_place_observations_coordinates",
+        ),
     )

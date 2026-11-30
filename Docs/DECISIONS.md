@@ -2,7 +2,7 @@
 
 - Version: 1.0.0
 - Status: BASELINED (revisable via change request)
-- Last updated: 2026-11-11
+- Last updated: 2026-11-30 (P2-STORE-05 구현 기록 추가)
 
 ## 1. 확정 기술 설계 결정
 
@@ -28,7 +28,7 @@
 
 | ID | 미정 항목 | 검증 필요 사항 |
 |---|---|---|
-| OPEN-001 | 카카오/Naver 또는 다른 장소 공급자 | 보관·재표시·AI 분석·상업적 사용·요금·지역 커버리지 | 2026-11-28 승인 기록: 공공데이터 우선 전략 채택 — 주력 소상공인시장진흥공단 상가(상권)정보 API, 후속 보완 행정안전부 지방행정 인허가 데이터, 카카오·네이버 장소 API는 자체 매장 DB용 보류, OSM 예비 후보 유지. **승인 범위는 전략·주력 공급자 선정까지이며, 공급자별 세부 이용 권한·데이터셋 정책·미지 항목은 별도 대조·승인 필요**(Docs/P2-STORE-03-provider-evaluation.md·Docs/P2-STORE-04-provider-design.md). |
+| OPEN-001 | 카카오/Naver 또는 **다른 장소 공급자** | **2026-11-28 사용자 승인:** 공공데이터 우선 전략 채택 — **주력 소상공인시장진흥공단 상가(상권)정보 API(공공데이터포털 15012005)**, 후속 보완 행정안전부 지방행정 인허가 데이터, 카카오·네이버 장소 API는 자체 매장 DB용 보류, OSM 예비 후보 유지. 승인 범위는 전략·주력 공급자 선정까지 — 공급자별 세부 이용 권한·데이터셋 정책·미지 항목은 별도 대조·승인 필요(P2-STORE-03·P2-STORE-04 문서). **2026-11-30 P2-STORE-05 구현:** 공급자/정책/참조/관측 저장 기반(ORM `app/db/models.py` + Alembic 003, `data_providers`·`data_usage_policies`(+목적별 결정)·`provider_place_refs`·`place_observations`)·공단 place 어댑터(`app/discovery/semas_provider.py`, 합성 transport 테스트)의 코드·DB-free 검증 완료(기존 001/002 미수정, 개발 DB 적용은 별도 승인). 실제 키·실호출·메뉴얼 바이너리(번들)·공식 업종 코드값·이용약관 대조·실데이터 수집·서현역 POC는 미실행. 저장 권한 게이트가 미확인 정책 기본 차단. 계약 변경 필요 사안(공급자 ID 세대 구분 등) 확인 시: 승인 전 구현 금지·보고. |
 | OPEN-002 | 지도 렌더링 공급자 | 지도 라이선스·가격·접근성·성능 |
 | OPEN-003 | 한국어 OCR 모델 | PaddleOCR 한국어 지원 모델 vs Tesseract 등 실측 |
 | OPEN-004 | 서비스용 LLM | 한국어 프로모션 추출 성능, GPU 메모리·실행시간 |

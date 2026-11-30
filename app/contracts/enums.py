@@ -85,6 +85,32 @@ class ScopeCompleteness(StrEnum):
     UNKNOWN = "UNKNOWN"
 
 
+class PolicyPurpose(StrEnum):
+    """Purpose-scoped rights used by ``data_usage_policies`` (DATA_MODEL §3).
+
+    Each purpose is judged separately; an unconfirmed purpose is not implied
+    allowed by another purpose's status. Values are storage-stable contract
+    tokens (Korean gloss kept as documentation, not value text).
+    """
+
+    COLLECTION = "COLLECTION"  # 수집
+    STORAGE = "STORAGE"  # 저장
+    PROCESSING = "PROCESSING"  # 가공
+    INTERNAL_ANALYSIS = "INTERNAL_ANALYSIS"  # 내부 분석
+    SERVICE_DISPLAY = "SERVICE_DISPLAY"  # 서비스 표시
+    EXTERNAL_AI_TRANSFER = "EXTERNAL_AI_TRANSFER"  # 외부 AI 전송
+    REDISTRIBUTION = "REDISTRIBUTION"  # 재배포
+    COMMERCIAL_USE = "COMMERCIAL_USE"  # 상업적 이용
+
+
+class ObservationSource(StrEnum):
+    """Where a place observation came from (recorded, not a rights verdict)."""
+
+    OFFICIAL_API = "OFFICIAL_API"
+    MERCHANT_SUBMISSION = "MERCHANT_SUBMISSION"
+    MANUAL_REVIEW = "MANUAL_REVIEW"
+
+
 class ErrorSeverity(StrEnum):
     CRITICAL = "CRITICAL"
     HIGH = "HIGH"
@@ -98,6 +124,8 @@ __all__ = [
     "ErrorSeverity",
     "ExecutionStatus",
     "MonitorChangeType",
+    "ObservationSource",
+    "PolicyPurpose",
     "PromotionLifecycle",
     "PromotionScopeType",
     "PromotionValidationStatus",

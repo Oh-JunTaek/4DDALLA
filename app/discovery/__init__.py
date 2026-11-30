@@ -30,12 +30,25 @@ from .providers import (
     SyntheticPlaceProvider,
     haversine_meters,
 )
+from .semas_provider import (
+    DATASET_ID,
+    SEMAS_BASE_ENDPOINT,
+    SEMAS_OPERATION,
+    SEMAS_PROVIDER_ID,
+    SEMAS_SERVICE_KEY_ENV,
+    SemasPlaceProvider,
+)
 
 __all__ = [
     "CANDIDATE_DUPLICATE_STATUS_VALUES",
     "CROSS_PROVIDER_DUPLICATE_KEY_UNDEFINED",
+    "DATASET_ID",
     "DATA_USE_UNCONFIRMED_ISSUE_CODE",
     "DEFAULT_PROVIDER_CONTRACT_VERSION",
+    "SEMAS_BASE_ENDPOINT",
+    "SEMAS_OPERATION",
+    "SEMAS_PROVIDER_ID",
+    "SEMAS_SERVICE_KEY_ENV",
     "SYNTHETIC_PLACES",
     "CandidateDuplicateStatus",
     "Coordinate",
@@ -47,6 +60,7 @@ __all__ = [
     "ProviderPlaceRef",
     "ProviderSearchPage",
     "ProviderSearchRequest",
+    "SemasPlaceProvider",
     "StoreCandidate",
     "StoreDiscovery",
     "StoreDiscoveryInput",
