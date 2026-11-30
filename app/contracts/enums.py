@@ -16,6 +16,19 @@ class SourceIdentityStatus(StrEnum):
     REJECTED = "REJECTED"
 
 
+class DataUseRights(StrEnum):
+    """후보가 선언한 데이터 사용 권리 (엔진 차단용; 선언이지 판정이 아님).
+
+    ``STORE_ALLOWED``=정책 범위 내 저장/표시 선언, ``DISPLAY_ONLY``=일시 표시만,
+    ``UNKNOWN``=미확인 → 미확인을 해제로 해석하지 않는다. 실제 저장/표시는 서버
+    정책 레지스터의 별개 게이트다. 값은 계약 토큰(호환).
+    """
+
+    STORE_ALLOWED = "STORE_ALLOWED"
+    DISPLAY_ONLY = "DISPLAY_ONLY"
+    UNKNOWN = "UNKNOWN"
+
+
 class CollectionPermissionStatus(StrEnum):
     ALLOWED = "ALLOWED"
     RESTRICTED = "RESTRICTED"
@@ -121,6 +134,7 @@ class ErrorSeverity(StrEnum):
 __all__ = [
     "CollectionPermissionStatus",
     "ContentClassification",
+    "DataUseRights",
     "ErrorSeverity",
     "ExecutionStatus",
     "MonitorChangeType",

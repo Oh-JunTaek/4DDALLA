@@ -462,6 +462,21 @@ class PlaceObservation(Base):
     latitude: Mapped[float | None] = mapped_column(sa.Float(), nullable=True)
     longitude: Mapped[float | None] = mapped_column(sa.Float(), nullable=True)
     source_reference: Mapped[str | None] = mapped_column(sa.Text(), nullable=True)
+    # P2-STORE-05/06 가이드 필드 확장(선택 누락=NULL). ``address``는 도로명주소
+    # 후보 계약, ``jibun_address``는 지번주소. ``provider_stated_period``는 원시
+    # 월 문자열(예: "202503")이며 임의 일자 변환·추론하지 않는다. 업종 코드는
+    # 공급자 원문 값.
+    branch_name: Mapped[str | None] = mapped_column(sa.Text(), nullable=True)
+    jibun_address: Mapped[str | None] = mapped_column(sa.Text(), nullable=True)
+    building_name: Mapped[str | None] = mapped_column(sa.Text(), nullable=True)
+    floor: Mapped[str | None] = mapped_column(sa.Text(), nullable=True)
+    unit: Mapped[str | None] = mapped_column(sa.Text(), nullable=True)
+    category_large: Mapped[str | None] = mapped_column(sa.Text(), nullable=True)
+    category_mid: Mapped[str | None] = mapped_column(sa.Text(), nullable=True)
+    category_small: Mapped[str | None] = mapped_column(sa.Text(), nullable=True)
+    service_category: Mapped[str | None] = mapped_column(sa.Text(), nullable=True)
+    provider_stated_period: Mapped[str | None] = mapped_column(sa.Text(), nullable=True)
+    dataset_identifier: Mapped[str | None] = mapped_column(sa.Text(), nullable=True)
     created_at: Mapped[datetime.datetime] = mapped_column(
         sa.DateTime(timezone=True), nullable=False, server_default=sa.func.now()
     )

@@ -51,7 +51,7 @@ from uuid import UUID, uuid4
 
 from pydantic import Field, StrictInt, field_validator
 
-from app.contracts.enums import ExecutionStatus
+from app.contracts.enums import DataUseRights, ExecutionStatus
 from app.contracts.envelope import ContractModel, ExecutionIssue
 
 #: Synthetic-provider fixtures declare this contract version; coordinator
@@ -69,18 +69,6 @@ _SUPPORTED_RADII_M = (800, 1000)
 
 _LATITUDE = Annotated[float, Field(ge=-90.0, le=90.0, allow_inf_nan=False)]
 _LONGITUDE = Annotated[float, Field(ge=-180.0, le=180.0, allow_inf_nan=False)]
-
-
-class DataUseRights(StrEnum):
-    """Provider-declared handling rights (fixture/modelled states, not a verdict).
-
-    Values model the *declared* policy only; the engine never confirms rights
-    itself, and a real provider's rights remain subject to OPEN-001 decisions.
-    """
-
-    STORE_ALLOWED = "STORE_ALLOWED"  # declared: storage/display within policy
-    DISPLAY_ONLY = "DISPLAY_ONLY"  # declared: transient display, no retention
-    UNKNOWN = "UNKNOWN"  # not confirmed -> coordinator blocks and records issue
 
 
 class CandidateDuplicateStatus(StrEnum):
@@ -181,12 +169,32 @@ class ProviderPlaceRef(ContractModel):
 
 
 class ProviderPlace(_GeoPoint, _Audited):
-    """One place as reported by a provider (synthetic or, later, real)."""
+    """One place as reported by a provider (synthetic or, later, real).
+
+    The optional fields below are the compatible (minor) extension for the
+    공단 guide field set (P2-STORE-05/06): 지점명·주소·업종 코드·건물·층/호·
+    공급자 기준년월·데이터셋 식별자. 누락·빈 값은 NULL/None이며, 공급자 기준년월은
+    원시 월 문자열 그대로 둔다(임의의 일자·시각 변환 금지). 업종 코드는 공급자
+    원문 값일 뿐 서비스 분류 확정이 아니다. ``service_category``는 가이드 필드표에서
+    확정 대응이 없어 현재 어댑터가 채우지 않는다(값 발명 금지).
+    """
 
     provider_id: str = Field(min_length=1)
     external_id: str = Field(min_length=1)
     display_name: str = Field(min_length=1)
     category: str | None = None
+    dataset_identifier: str | None = None
+    branch_name: str | None = None
+    road_address: str | None = None
+    jibun_address: str | None = None
+    category_large: str | None = None
+    category_mid: str | None = None
+    category_small: str | None = None
+    service_category: str | None = None
+    building_name: str | None = None
+    floor: str | None = None
+    unit: str | None = None
+    provider_stated_period: str | None = None
 
 
 class StoreCandidate(_GeoPoint, _Audited):
@@ -202,6 +210,19 @@ class StoreCandidate(_GeoPoint, _Audited):
     display_name: str = Field(min_length=1)
     provider_refs: tuple[ProviderPlaceRef, ...]
     source_category: str | None = None
+    # P2-STORE-05/06 가이드 필드 확장(선택 누락=None, 기준년월 원시 문자열).
+    dataset_identifier: str | None = None
+    branch_name: str | None = None
+    road_address: str | None = None
+    jibun_address: str | None = None
+    category_large: str | None = None
+    category_mid: str | None = None
+    category_small: str | None = None
+    service_category: str | None = None
+    building_name: str | None = None
+    floor: str | None = None
+    unit: str | None = None
+    provider_stated_period: str | None = None
     evidence: tuple[EvidenceKind, ...] = ()
     data_use: DataUseRights
     duplicate_status: CandidateDuplicateStatus = CandidateDuplicateStatus.UNKNOWN

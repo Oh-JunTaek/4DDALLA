@@ -135,11 +135,10 @@ class _SchemaInvalid(Exception):
 class _Record(BaseModel):
     """가이드 필드표 기준 레코드 파싱 결과(합성 테스트 형상).
 
-    필수: bizesId/bizesNm/lon/lat(WGS84). ``category_code``는 있을 때만 읽는다
-    (값은 운영 맵핑의 입력일 뿐 — 맵핑 값·공식 코드목록은 별도 관리, 임의 생성
-    금지). 지점명·주소·건물·층·호 등 나머지 가이드 필드는 현행 StoreDiscovery
-    계약(ProviderPlace)이 나르지 않으므로 파싱 대상에서 제외하고 계약 확장
-    사안으로 둔다.
+    필수: bizesId/bizesNm/lon/lat(WGS84). 선택: 지점명·도로명/지번주소·업종
+    대/중/소분류·건물명·층/호(빈 값·미확인은 None). ``service_category``는 가이드
+    필드표에서 확정 대응이 없는 서비스 업종 구분이라 채우지 않는다(값 발명
+    금지). 업종 코드는 공급자 원문 값이며 서비스 분류 확정이 아니다.
     """
 
     model_config = ConfigDict(extra="ignore")
@@ -148,7 +147,15 @@ class _Record(BaseModel):
     name: str
     longitude: float
     latitude: float
-    category_code: str | None = None
+    branch_name: str | None = None
+    road_address: str | None = None
+    jibun_address: str | None = None
+    category_large: str | None = None
+    category_mid: str | None = None
+    category_small: str | None = None
+    building_name: str | None = None
+    floor: str | None = None
+    unit: str | None = None
 
     @field_validator("bizes_id", "name")
     @classmethod
@@ -192,15 +199,36 @@ def _record_from_payload(payload: Any, index: int) -> _Record:
             name=payload.get("bizesNm"),  # type: ignore[arg-type]
             longitude=_to_float(lon, "lon"),
             latitude=_to_float(lat, "lat"),
-            category_code=_first_text(
-                payload, ("indsSclsCd", "indsMclsCd", "indsLclsCd")
-            ),
+            branch_name=_text_or_none(payload.get("brchNm")),
+            road_address=_text_or_none(payload.get("rdnmAdr")),
+            jibun_address=_text_or_none(payload.get("lnoAdr")),
+            category_large=_text_or_none(payload.get("indsLclsCd")),
+            category_mid=_text_or_none(payload.get("indsMclsCd")),
+            category_small=_text_or_none(payload.get("indsSclsCd")),
+            building_name=_text_or_none(payload.get("bldNm")),
+            floor=_text_or_none(payload.get("flrNo")),
+            unit=_text_or_none(payload.get("hoNo")),
         )
     except Exception as exc:  # pydantic ValidationError and shape guards
         raise _SchemaInvalid(f"items[{index}]") from exc
 
 
+def _text_or_none(value: Any) -> str | None:
+    """문자열/정수 월·코드 값을 스크립 없이 문자열로 보존(유한 값만 허용)."""
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, (str, int)):
+        text = str(value).strip()
+        return text or None
+    return None
+
+
 def _int_or_none(value: Any, field: str) -> int | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise _SchemaInvalid(field)
+    return value
     if value is None:
         return None
     if isinstance(value, bool) or not isinstance(value, int):
@@ -403,17 +431,33 @@ class SemasPlaceProvider:
         if num_raw is not None and num_raw < 1:
             raise self._schema_error()
         num_used = num_raw if num_raw is not None else self._page_size
+        # 공급자 기준년월(월 문자열)은 그대로 보존한다 — 특정 일자·시각 변환 금지.
+        stated_period = _text_or_none(header.get("stdrYm"))
         records: list[ProviderPlace] = []
         for index, item in enumerate(raw_items):
             try:
                 record = _record_from_payload(item, index)
+                category = (
+                    record.category_small
+                    or record.category_mid
+                    or record.category_large
+                )
                 place = ProviderPlace(
                     provider_id=self.provider_id,
                     external_id=record.bizes_id,
                     display_name=record.name,
-                    category=self._category_mapping.get(record.category_code)
-                    if record.category_code
-                    else None,
+                    category=self._category_mapping.get(category) if category else None,
+                    dataset_identifier=self.dataset_identifier,
+                    branch_name=record.branch_name,
+                    road_address=record.road_address,
+                    jibun_address=record.jibun_address,
+                    category_large=record.category_large,
+                    category_mid=record.category_mid,
+                    category_small=record.category_small,
+                    building_name=record.building_name,
+                    floor=record.floor,
+                    unit=record.unit,
+                    provider_stated_period=stated_period,
                     latitude=record.latitude,
                     longitude=record.longitude,
                 )
