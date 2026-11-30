@@ -8,7 +8,7 @@
 
 | PART | 목표 | 상태 |
 |---|---|---|
-| A | P2-STORE-06B 미완료 구현·검증 (계약 확장·이중 저장 게이트·정책선택 수정·트랜잭션 격리·공간 조회·004) | in-progress (구현·검증 완료, 커밋·푸시 직전) |
+| A | P2-STORE-06B 미완료 구현·검증 (계약 확장·이중 저장 게이트·정책선택 수정·트랜잭션 격리·공간 조회·004) | COMPLETE (커밋 `e203e54`·develop 푸시·원격 일치) |
 | B | P2-STORE-07 공단 실API 연동 (권한 확인·예산 관리기·smoke·어댑터 수정·공식 업종 목록) | not-started |
 | C | P2-STORE-08 서현역 실데이터 POC | not-started |
 | D | P2-STORE-09 수집 실행기·조회 API·변경 수집 검토 | not-started |
@@ -25,7 +25,7 @@
 - [x] A.6 공간 조회 구조: `app/storage/read.py` `find_stores_within` — 최신 허용 관측, WGS84 (경도,위도) 순서·미터(ST_Distance)·`ST_DWithin`, 조회 시점 목적·기간 확인, 매장 중복 제거, 출처/정책 추적, 읽기 전용. 권리 미확인은 조회 제외(저장과 별개 판정 — 저장≠표시).
 - [x] A.7 리비전 재확인(003 적용 상태 실측)→additive **004** 작성(`place_observations` 상세 nullable 컬럼 11종); 001/002/003 미수정·기존 데이터 삭제 없음; 오프라인 SQL 방출 + 격리 실DB 왕복(001→004→001→004 통과)·제약/지오메트리/인덱스/ORM 검사; 사전 백업 검증 후 **개발 DB 004 적용**(downgrade·삭제 없음).
 - [x] A.8 실제 `StoreStorage.store()` 포함 수용 검증: DISPLAY_ONLY/UNKNOWN 차단·최신 금지 정책 우선·만료/미래효력/데이터셋 불일치/목적 미확인 차단·후보 실패 격리·고아 0·동명 비병합·동일 배치 멱등·주소/지점명/업종/기준년월 보존·공간 조회.
-- [ ] 커밋·develop 푸시·원격 HEAD 일치 확인(커밋 후 ID를 본 문서·HANDOFF §S에 기입).
+- [x] 커밋·develop 푸시·원격 HEAD 일치 확인 — 커밋 `e203e54`, `origin/develop` 푸시 완료, 원격 `e203e54…`=로컬 HEAD 일치(HANDOFF §S·본 문서 커밋 기록).
 
 ## 결정·제약 기록
 
