@@ -1,8 +1,11 @@
 # 4 DDALLA — P2-STORE-05 물리 저장 모델 구현 기록 (data_providers · policies · refs · observations)
 
 - Related ticket: P2-STORE-05 (공공데이터 어댑터 및 매장 저장 기반 구현, 사용자 승인 2026-11-29)
-- Status: **구현 기록(로컬, DB-free 검증)**. 신규 ORM(``app/db/models.py``) + Alembic revision **003**(``alembic/versions/003_p2store05_provider_storage.py``) 작성·로컬 커밋 완료. rev 001/002 미수정, 기존 데이터 삭제 없음, 개발 DB 미적용(별도 승인), 비밀정보 저장 없음.
-- 오프라인 마이그레이션 SQL 검증: `alembic upgrade 002:003 --sql`·`downgrade 003:002 --sql` 정상 방출 확인(연결 없음, 더미 URL, 값 비출력). 스크래치 실DB 왕복·신규 ORM 메타데이터 부분집합 검사는 옵트인 격리 검증(`DDALLA_TEST_ISOLATED_MIGRATION_DB=1`)에 포함되어 **환경 의존(미실행 보고 예정)**.
+- Status: **구현 기록(로컬, 검증 완료 확증)**. 신규 ORM(``app/db/models.py``) + Alembic revision **003**(``alembic/versions/003_p2store05_provider_storage.py``) 작성·커밋. rev 001/002 미수정, 기존 데이터 삭제 없음, 비밀정보 저장 없음.
+- 검증 상태(2026-11-30, Docker 운영 권한 승인 후):
+  - 오프라인 마이그레이션 SQL 방출 확인(연결 없음, 더미 URL, 값 비출력) + **옵트인 격리 검증 실DB 왕복 통과 79 passed**(001→003→001→003, 도메인+거버넌스 테이블·제약·지오메트리·인덱스·ORM 부분집합·스크래치 정리 — `tests/test_db_layer.py`).
+  - **개발 DB 003 적용 완료(수정 범위 승인 티켓+사전 게이트·백업 조건 충족 시):** rev 002→003 추가형 upgrade 정상, 거버넌스 5테이블 존재·기존 테이블 유지 확인(다운그레이드·삭제 없음). 사전 백업: 기존 `4ddalla-20261125.dump`(pg_restore --list rc=0/35) + 003 직전 현행 백업(rc=0/62, 17,485B, `C:\Users\wns53\AppData\Local\4DDALLA\backups\`) — 로컬 전용, 값 비기록.
+  - 재검증: 전체 스위트(라이브 포함) **281 passed, 2 skipped**(옵트인 격리 2 미실행 상태; 스킵 사유 문서화).
 - 물리 타입·정규화·동시성 세부는 미검증·미승인 후보이며, 계약·정책 변경 시 보고 후 반영(DECISIONS.md 변경 관리).
 
 ## 1. 구현된 테이블(003 증분, additive)

@@ -1,12 +1,37 @@
-"""소상공인시장진흥공단 상가(상권)정보 API place provider (P2-STORE-05).
+"""소상공인시장진흥공단 상가(상권)정보 API place provider (P2-STORE-05/P2-STORE-06).
 
-공식 출처: 공공데이터포털 「소상공인시장진흥공단_상가(상권)정보_API」,
-https://www.data.go.kr/data/15012005/openapi.do (2026-11-28 확인). 베이스
-엔드포인트·문서화된 오퍼레이션(반경 계열 ``storeListInRadius``)·주요 필드
-(``bizesId``·``bizesNm``·주소·경도/위도(WGS84)·상권업종 분류 계열)·반경/페이지
-문서화는 공개 페이지 기준이며, **활용가이드(``소상공인시장진흥공단_상가(상권)정보_OpenApi
-활용가이드_260805.zip``) 내용·응답 래핑·오류코드 값·인증 인코딩 세부는 이
-티켓에서 미확인**이다(바이너리 자료는 로컬 도구로 내용 미추출 — §11 보고).
+공식 출처:
+
+- 공공데이터포털 「소상공인시장진흥공단_상가(상권)정보_API」
+  https://www.data.go.kr/data/15012005/openapi.do (2026-11-28 확인).
+- 공식 활용가이드 ``Docs/SEMAS_OpenAPI_guide_260805.txt`` — 사용자가 UTF-8
+  텍스트 변환본으로 제공(표제 2026.7, 확인 2026-11-30, 174597 bytes,
+  sha256 1897a1637a97d6f6381d7d26d8fbd7b05ee0efd4920864322c4a006174b1836f).
+  **가이드를 기술 명세의 우선 근거로 사용한다.** 원본 zip의 재배포 권리는
+  별도 확인 대상이며, 이 모듈은 문서 내용을 전재하지 않고 명세만 근거로 삼는다.
+
+가이드 기반 확인 계약(요약, 상세는 ``Docs/P2-STORE-05-adapter-notes.md``):
+
+- 베이스 ``https://apis.data.go.kr/B553077/api/open/sdsc2`` +
+  ``/storeListInRadius``; 인증 ``serviceKey``(필수, URL Encode, "중복 적용에
+  주의" 안내).
+- ``radius``(필수, 최대 2000 m) · ``cx``/``cy``(WGS84 경도/위도) · ``pageNo`` ·
+  ``numOfRows``(최대 1000) · ``type``(json/xml 중 json만 구현) · 선택 업종 필터
+  ``indsLclsCd``/``indsMclsCd``/``indsSclsCd``(가이드 예시 표기 I2 / I201 /
+  I20102 — 예시 값이 공식 전체 목록은 아님).
+- 정상 ``resultCode`` ``00``(2자리, 그 외는 제공자 오류) · 헤더 ``resultMsg``
+  예: "NORMAL SERVICE" · 헤더 ``stdrYm`` = 공급자 데이터 기준년월(월 단위)로,
+  임의의 특정 일자·수집 시각으로 변환하지 않는다.
+- 문서상 처리 제한 표기(예: 초당 30건 수준)와 사용자 화면의 기능별 일일
+  트래픽 표기가 있다. **트래픽 표기를 모든 기능의 합산 호출 허가로 해석하지
+  않는다.** 실제 예산·동시성 수치는 조사·승인 전 임의 설정 금지.
+- 원천 데이터 갱신주기: 문서 '분기별' 표기(사용자 확인과 정합).
+
+JSON의 정확한 래핑·자료형은 **별도 실측 검증 대상**으로 유지한다: 이 어댑터의
+파서는 가이드 XML 구조에 대응하는 매핑 형태(``response.header``/``response.body``)
+를 합성 테스트에서 다루며, 그 외 형상은 추측 없이 ``response_schema_invalid``로
+정규화한다. 기존 최상위 ``items`` 기반 파서는 합성 픽스처 전용이며 실제 명세로
+취급하지 않는다.
 
 원칙:
 
@@ -62,9 +87,9 @@ DATASET_ID = "15012005"
 #: Proposed environment variable name (ticket §8); value never committed.
 SEMAS_SERVICE_KEY_ENV = "SEMAS_SERVICE_KEY"
 
-#: Request parameter names. The public page documents cx/cy (WGS84), 반경(미터),
-#: pageNo/numOfRows; exact spellings for the radius value and the service key
-#: follow usual 공공데이터포털 convention but remain guide-verification items.
+#: Request parameter names — 가이드(``Docs/SEMAS_OpenAPI_guide_260805.txt``,
+#: 2026-11-30 확인) 기준. ``serviceKey``는 요청 예시 기준 표기이며 중복 URL
+#: 인코딩은 금지다(기본 전송 계층에서 1회 인코딩).
 _PARAM = {
     "service_key": "serviceKey",
     "cx": "cx",
@@ -73,8 +98,21 @@ _PARAM = {
     "page_no": "pageNo",
     "num_of_rows": "numOfRows",
     "type": "type",
+    "inds_lcls": "indsLclsCd",
+    "inds_mcls": "indsMclsCd",
+    "inds_scls": "indsSclsCd",
 }
 _PARAM_TYPE_JSON = "json"
+
+#: 가이드 상한(초과 요청은 추정 보정 없이 거부).
+_MAX_RADIUS_M = 2000
+_MAX_PAGE_SIZE = 1000
+#: 선택 업종 필터 파라미터(값은 운영 설정; 공식 전체 목록 미확인 —
+#: 코드값 임의 생성·보정 금지).
+_CATEGORY_FILTER_PARAMS = ("indsLclsCd", "indsMclsCd", "indsSclsCd")
+#: 정상 resultCode 표기(2자리 "00"); JSON 정수 표기(0) 허용은 변환 형태가
+#: 실측 전이므로 문자열 비교로 처리한다.
+_GOOD_RESULT_CODES = frozenset({"00"})
 
 _TIMEOUT_SECONDS = 30.0  # local safety default (client timeout, not a provider quota)
 
@@ -87,6 +125,7 @@ _RETRYABLE_HTTP = frozenset(
 _TRANSPORT_ERROR_MESSAGE = "place-provider transport failure (details withheld)"
 _SERVICE_KEY_MISSING_MESSAGE = "place-provider service key not configured"
 _SCHEMA_ERROR_MESSAGE = "place-provider response failed schema validation"
+_PROVIDER_RESULT_MESSAGE = "place-provider returned an unsuccessful result code"
 
 
 class _SchemaInvalid(Exception):
@@ -94,12 +133,13 @@ class _SchemaInvalid(Exception):
 
 
 class _Record(BaseModel):
-    """Synthetic-fixture-shaped record; live shape must match or fail loudly.
+    """가이드 필드표 기준 레코드 파싱 결과(합성 테스트 형상).
 
-    Model: bizesId/bizesNm/lon/lat required, address optional. The actual key
-    set/nesting is UNVERIFIED — a mismatch yields response_schema_invalid, never
-    a guessed remap. ``category_code`` is read only when the payload carries a
-    category-ish field; it feeds the operator-supplied mapping, not a guess.
+    필수: bizesId/bizesNm/lon/lat(WGS84). ``category_code``는 있을 때만 읽는다
+    (값은 운영 맵핑의 입력일 뿐 — 맵핑 값·공식 코드목록은 별도 관리, 임의 생성
+    금지). 지점명·주소·건물·층·호 등 나머지 가이드 필드는 현행 StoreDiscovery
+    계약(ProviderPlace)이 나르지 않으므로 파싱 대상에서 제외하고 계약 확장
+    사안으로 둔다.
     """
 
     model_config = ConfigDict(extra="ignore")
@@ -108,7 +148,6 @@ class _Record(BaseModel):
     name: str
     longitude: float
     latitude: float
-    address: str | None = None
     category_code: str | None = None
 
     @field_validator("bizes_id", "name")
@@ -131,6 +170,15 @@ def _to_float(value: Any, field: str) -> float:
     return number
 
 
+def _first_text(payload: Mapping, keys: tuple[str, ...]) -> str | None:
+    """키가 순서대로 있으면 첫 비공백 문자열 반환(빈 값·미확인 구분은 None)."""
+    for key in keys:
+        value = payload.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return None
+
+
 def _record_from_payload(payload: Any, index: int) -> _Record:
     if not isinstance(payload, Mapping):
         raise _SchemaInvalid(f"items[{index}]")
@@ -144,8 +192,9 @@ def _record_from_payload(payload: Any, index: int) -> _Record:
             name=payload.get("bizesNm"),  # type: ignore[arg-type]
             longitude=_to_float(lon, "lon"),
             latitude=_to_float(lat, "lat"),
-            address=payload.get("address"),
-            category_code=payload.get("category"),
+            category_code=_first_text(
+                payload, ("indsSclsCd", "indsMclsCd", "indsLclsCd")
+            ),
         )
     except Exception as exc:  # pydantic ValidationError and shape guards
         raise _SchemaInvalid(f"items[{index}]") from exc
@@ -184,11 +233,26 @@ class SemasPlaceProvider:
         data_use: DataUseRights = DataUseRights.UNKNOWN,
         contract_version: str = DEFAULT_PROVIDER_CONTRACT_VERSION,
         category_mapping: Mapping[str, str] | None = None,
+        category_filters: Mapping[str, str] | None = None,
     ) -> None:
         if not self.provider_id:
             raise ValueError("provider_id must not be empty")
-        if page_size < 1:
-            raise ValueError("page_size must be >= 1")
+        if (
+            isinstance(page_size, bool)
+            or not isinstance(page_size, int)
+            or not 1 <= page_size <= _MAX_PAGE_SIZE
+        ):
+            raise ValueError(
+                f"page_size must be an integer between 1 and {_MAX_PAGE_SIZE}"
+            )
+        if category_filters is not None:
+            if any(key not in _CATEGORY_FILTER_PARAMS for key in category_filters):
+                raise ValueError("category_filters contains an unknown parameter")
+            for value in category_filters.values():
+                if not isinstance(value, str) or not value.strip():
+                    raise ValueError(
+                        "category_filters values must be non-empty strings"
+                    )
         if timeout_seconds <= 0:
             raise ValueError("timeout_seconds must be positive")
         if max_retries < 0:
@@ -204,6 +268,7 @@ class SemasPlaceProvider:
         self._timeout = timeout_seconds
         self._max_retries = max_retries
         self._category_mapping = dict(category_mapping or {})
+        self._category_filters = dict(category_filters or {})
         self._attempt_codes: list[str] = []
         self.data_use = data_use
         self.contract_version = contract_version
@@ -294,22 +359,50 @@ class SemasPlaceProvider:
     def _parse_page(
         self, payload: Any, page_no: int
     ) -> tuple[tuple[ProviderPlace, ...], str | None]:
-        if not isinstance(payload, Mapping) or "items" not in payload:
+        """가이드 XML 구조 대응 파싱(래핑 실측 전까지의 계약 지점).
+
+        가이드(2026-11-30 확보)의 응답 예시는 ``response/header``
+        (resultCode·resultMsg·stdrYm)와 ``response/body``
+        (items/item·numOfRows·pageNo·totalCount) 구조다. JSON의 정확한 래핑·
+        자료형은 별도 실측 검증 대상이므로 그에 대응하는 매핑 형태만 다루고,
+        그 외 형상·값은 추측 없이 구조 오류로 정규화한다. ``stdrYm``은 월 단위
+        기준년월이며 특정 일자·시각으로 변환하지 않는다(현행 계약이 나르는
+        필드가 아니므로 값 보존은 계약 확장 사안).
+        """
+        if not isinstance(payload, Mapping):
             raise self._schema_error()
-        raw_items = payload["items"]
-        if not isinstance(raw_items, Sequence) or isinstance(raw_items, (str, bytes)):
+        response = payload.get("response")
+        if not isinstance(response, Mapping):
+            raise self._schema_error()
+        header = response.get("header")
+        body = response.get("body")
+        if not isinstance(header, Mapping) or not isinstance(body, Mapping):
+            raise self._schema_error()
+        result_code = header.get("resultCode")
+        if isinstance(result_code, bool) or result_code is None:
+            raise self._schema_error()
+        if str(result_code) not in _GOOD_RESULT_CODES:
+            raise ProviderExecutionError(
+                _PROVIDER_RESULT_MESSAGE,
+                provider_id=self.provider_id,
+                error_code="provider.result_code",
+                retryable=False,
+            )
+        raw_items = body.get("items")
+        if isinstance(raw_items, Mapping):
+            raw_items = raw_items.get("item")
+        if raw_items is None:
+            raise self._schema_error()
+        if isinstance(raw_items, (str, bytes)) or not isinstance(raw_items, Sequence):
             raise self._schema_error()
         try:
-            total_count = _int_or_none(payload.get("totalCount"), "totalCount")
-            num_used = (
-                _int_or_none(payload.get("numOfRows"), "numOfRows") or self._page_size
-            )
+            total_count = _int_or_none(body.get("totalCount"), "totalCount")
+            num_raw = _int_or_none(body.get("numOfRows"), "numOfRows")
         except _SchemaInvalid as exc:
             raise self._schema_error() from exc
-        if num_used < 1:
+        if num_raw is not None and num_raw < 1:
             raise self._schema_error()
-        if total_count == 0 and len(raw_items) > 0:
-            raise self._schema_error()
+        num_used = num_raw if num_raw is not None else self._page_size
         records: list[ProviderPlace] = []
         for index, item in enumerate(raw_items):
             try:
@@ -335,8 +428,8 @@ class SemasPlaceProvider:
             if page_no > 1 and (page_no - 1) * num_used > total_count:
                 raise self._schema_error()
             if len(records) < num_used:
-                # a short page is the last page; totalCount semantics are
-                # not fully verified, so no anomaly raise
+                # 짧은 페이지는 마지막 페이지로 본다(totalCount 의미 실측 전 —
+                # 불일치 추정 보정 없음)
                 next_page = None
             else:
                 next_page = (
@@ -366,6 +459,13 @@ class SemasPlaceProvider:
                 error_code="page_token.invalid",
                 retryable=False,
             )
+        if request.radius_m > _MAX_RADIUS_M:
+            raise ProviderExecutionError(
+                "requested radius exceeds the provider maximum",
+                provider_id=self.provider_id,
+                error_code="radius.out_of_range",
+                retryable=False,
+            )
         service_key = self.resolve_service_key()
         params: dict[str, str] = {
             _PARAM["cx"]: str(request.center.longitude),
@@ -375,6 +475,7 @@ class SemasPlaceProvider:
             _PARAM["num_of_rows"]: str(self._page_size),
             _PARAM["type"]: _PARAM_TYPE_JSON,
         }
+        params.update(self._category_filters)
         if service_key is not None:
             params[_PARAM["service_key"]] = service_key
         elif not self._transport:

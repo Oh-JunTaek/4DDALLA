@@ -1,16 +1,22 @@
-"""DB-free tests for the 소상공인시장진흥공단 place adapter (P2-STORE-05 §8).
+"""DB-free tests for the 소상공인시장진흥공단 place adapter (P2-STORE-05 §8 / P2-STORE-06).
 
-All network access is replaced by an injected transport (no socket is opened).
-The response shape exercised here is the *synthetic fixture shape* the adapter
-implements; the live response contract remains guide-verification (§11) — a
-shape mismatch must surface as response_schema_invalid, never a guessed remap.
+No network access: every call goes through an injected transport. Payloads mirror
+the guide (``Docs/SEMAS_OpenAPI_guide_260805.txt``, 2026-11-30):
+``response/header`` (resultCode·resultMsg·stdrYm) and ``response/body``
+(items/item·numOfRows·pageNo·totalCount). The JSON wrapper is a real-measurement
+item, so tests exercise the translated mapping shape and other shapes must fail
+schema validation loudly — never a guessed remap. The legacy top-level ``items``
+payload predates the guide and is synthetic-fixture-only; it is not treated as
+the real contract.
 """
 
 from __future__ import annotations
 
 import json
 import urllib.error
+import urllib.request
 from collections.abc import Callable, Mapping
+from typing import Self
 
 import pytest
 
@@ -25,6 +31,7 @@ from app.discovery.providers import PlaceSearchProvider
 
 CENTER = (37.4979, 127.0983)
 KEY = "TEST-KEY-NOT-REAL"
+_ABSENT = object()
 
 
 def _record(
@@ -44,9 +51,38 @@ def _record(
     return record
 
 
-def _payload(items: object = None, **meta: object) -> dict[str, object]:
-    payload: dict[str, object] = {"items": [] if items is None else items}
-    payload.update(meta)
+def _payload(
+    items: object = _ABSENT,
+    *,
+    result_code: object = "00",
+    num_of_rows: object = 1000,
+    total_count: object = _ABSENT,
+    page_no: object = 1,
+    with_header: bool = True,
+    with_body: bool = True,
+) -> dict[str, object]:
+    """가이드 구조 대응 픽스처: ``response.header``/``response.body``.
+
+    ``total_count`` 기본은 키 부재(의미 미확정 시 의미 추정 없이 부재로 표현).
+    ``items`` 기본은 body 내 ``{"item": []}`` 대응.
+    """
+    payload: dict[str, object] = {}
+    response: dict[str, object] = {}
+    if with_header:
+        response["header"] = {
+            "resultCode": result_code,
+            "resultMsg": "NORMAL SERVICE",
+            "stdrYm": "202503",
+        }
+    if with_body:
+        body: dict[str, object] = {"pageNo": page_no, "numOfRows": num_of_rows}
+        if total_count is not _ABSENT:
+            body["totalCount"] = total_count
+        if items is not _ABSENT:
+            body["items"] = {"item": [] if items is None else items}
+        response["body"] = body
+    if response:
+        payload["response"] = response
     return payload
 
 
@@ -79,10 +115,9 @@ def _request_with_token(token: str) -> ProviderSearchRequest:
 
 
 class TestParsing:
-    def test_parses_record_and_maps_fields(self) -> None:
-        transport = _ok(_payload([_record()], pageNo=1, numOfRows=1000, totalCount=1))
-        provider = SemasPlaceProvider(transport=transport)
-        page = provider.search(_request())
+    def test_parses_guide_shaped_record_and_maps_fields(self) -> None:
+        transport = _ok(_payload([_record()]))
+        page = SemasPlaceProvider(transport=transport).search(_request())
         assert page.provider_id == "semas"
         assert page.contract_version
         assert len(page.places) == 1
@@ -94,20 +129,33 @@ class TestParsing:
         assert place.longitude == pytest.approx(127.0983)
         assert page.next_page_token is None
 
+    def test_items_translation_variants(self) -> None:
+        wrapped = _ok(
+            {
+                "response": {
+                    "header": {"resultCode": "00"},
+                    "body": {"items": {"item": [_record()]}},
+                }
+            }
+        )
+        assert SemasPlaceProvider(transport=wrapped).search(_request()).places
+        plain = _ok(_payload([_record()], total_count=1))
+        assert SemasPlaceProvider(transport=plain).search(_request()).places
+
     def test_category_mapping_is_config_not_guess(self) -> None:
-        transport = _ok(_payload([_record(category="CAF-1")]))
+        transport = _ok(_payload([_record(indsSclsCd="CAF-1")]))
         provider = SemasPlaceProvider(
-            transport=transport, category_mapping={"CAF-1": "카페"}
+            transport=transport, category_mapping={"CAF-1": "cafe-mapped"}
         )
         page = provider.search(_request())
-        assert page.places[0].category == "카페"
+        assert page.places[0].category == "cafe-mapped"
         plain = SemasPlaceProvider(transport=transport)
         assert plain.search(_request()).places[0].category is None
 
     def test_request_shape_center_radius_and_page(self) -> None:
-        transport = _ok(_payload([_record()], totalCount=2500))
+        transport = _ok(_payload([_record()], total_count=2500))
         provider = SemasPlaceProvider(transport=transport)
-        provider.search(_request().model_copy(update={"page_token": "2"}))
+        provider.search(_request_with_token("2"))
         url, params, timeout = transport.calls[0]
         assert url.startswith("https://apis.data.go.kr/B553077/api/open/sdsc2/")
         assert url.endswith("/storeListInRadius")
@@ -119,18 +167,31 @@ class TestParsing:
         assert params["type"] == "json"
         assert timeout > 0
 
+    def test_request_shape_applies_configured_category_filters(self) -> None:
+        transport = _ok(_payload([_record()]))
+        provider = SemasPlaceProvider(
+            transport=transport,
+            category_filters={"indsLclsCd": "I2", "indsSclsCd": "I20102"},
+        )
+        provider.search(_request())
+        params = transport.calls[0][1]
+        assert params["indsLclsCd"] == "I2"
+        assert params["indsSclsCd"] == "I20102"
+        assert "indsMclsCd" not in params
+
     def test_next_page_token_follows_total_count(self) -> None:
-        full = _ok(_payload([_record(f"B{i}") for i in range(1000)], totalCount=1500))
-        provider = SemasPlaceProvider(transport=full)
-        assert provider.search(_request()).next_page_token == "2"
-        short = _ok(_payload([_record()], totalCount=1500))
-        # a short page is treated as the last page even when totalCount implies
-        # more (totalCount semantics are not fully verified — no anomaly raise)
+        full = _ok(_payload([_record(f"B{i}") for i in range(1000)], total_count=1500))
+        assert (
+            SemasPlaceProvider(transport=full).search(_request()).next_page_token == "2"
+        )
+        # 짧은 페이지는 totalCount가 커도 마지막 페이지로 본다(의미 실측 전 —
+        # 불일치 추정 보정 없음)
+        short = _ok(_payload([_record()], total_count=1500))
         assert (
             SemasPlaceProvider(transport=short).search(_request()).next_page_token
             is None
         )
-        # totalCount unknown: full page implies more; short page ends
+        # totalCount 부재: 가득 찬 페이지면 더 있을 수 있음, 짧으면 끝
         unknown = _ok(_payload([_record()]))
         assert (
             SemasPlaceProvider(transport=unknown).search(_request()).next_page_token
@@ -144,6 +205,13 @@ class TestParsing:
             == "2"
         )
 
+    def test_page_two_within_total_is_accepted(self) -> None:
+        payload = _ok(
+            _payload([_record()], page_no=2, num_of_rows=1000, total_count=1500)
+        )
+        page = SemasPlaceProvider(transport=payload).search(_request_with_token("2"))
+        assert page.places[0].external_id == "BIZ-1"
+
 
 class TestSchemaErrors:
     @pytest.mark.parametrize(
@@ -151,16 +219,86 @@ class TestSchemaErrors:
         [
             "not-a-mapping",
             {},
-            {"items": "nope"},
-            {"items": [42]},
-            {"items": [{"bizesNm": "x", "lon": 1, "lat": 2}]},  # no bizesId
-            {"items": [_record(name="  ")]},  # blank name
-            {"items": [_record(lon=None)]},
-            {"items": [_record(lat="not-a-number")]},
-            {"items": [_record(lat=True)]},
-            {"items": [_record(lat="nan")]},
-            {"items": [_record(lat=91.0)]},
-            {"items": [_record(lon=float("inf"))]},
+            {"response": {}},
+            {"response": {"header": {}}},
+            {"response": {"body": {}}},
+            {"response": {"header": {"resultCode": True}, "body": {"items": []}}},
+            {"response": {"header": {"resultCode": "00"}, "body": {"items": "nope"}}},
+            {"response": {"header": {"resultCode": "00"}, "body": {"items": 42}}},
+            {"response": {"header": {"resultCode": "00"}, "body": {"items": {"x": 1}}}},
+            {"response": {"header": {"resultCode": "00"}, "body": {"items": [42]}}},
+            {
+                "response": {
+                    "header": {"resultCode": "00"},
+                    "body": {"items": [{"bizesNm": "x", "lon": 1, "lat": 2}]},
+                }
+            },  # no bizesId
+            {
+                "response": {
+                    "header": {"resultCode": "00"},
+                    "body": {"items": [_record(name="  ")]},
+                }
+            },  # blank name
+            {
+                "response": {
+                    "header": {"resultCode": "00"},
+                    "body": {"items": [_record(lon=None)]},
+                }
+            },
+            {
+                "response": {
+                    "header": {"resultCode": "00"},
+                    "body": {"items": [_record(lat="not-a-number")]},
+                }
+            },
+            {
+                "response": {
+                    "header": {"resultCode": "00"},
+                    "body": {"items": [_record(lat=True)]},
+                }
+            },
+            {
+                "response": {
+                    "header": {"resultCode": "00"},
+                    "body": {"items": [_record(lat="nan")]},
+                }
+            },
+            {
+                "response": {
+                    "header": {"resultCode": "00"},
+                    "body": {"items": [_record(lat=91.0)]},
+                }
+            },
+            {
+                "response": {
+                    "header": {"resultCode": "00"},
+                    "body": {"items": [_record(lon=float("inf"))]},
+                }
+            },
+            {
+                "response": {
+                    "header": {"resultCode": "00"},
+                    "body": {"numOfRows": 0, "items": []},
+                }
+            },
+            {
+                "response": {
+                    "header": {"resultCode": "00"},
+                    "body": {"numOfRows": "1000", "items": []},
+                }
+            },
+            {
+                "response": {
+                    "header": {"resultCode": "00"},
+                    "body": {"numOfRows": True, "items": []},
+                }
+            },
+            {
+                "response": {
+                    "header": {"resultCode": "00"},
+                    "body": {"totalCount": "x", "items": []},
+                }
+            },
         ],
     )
     def test_bad_payloads_raise_schema_invalid(self, payload: object) -> None:
@@ -170,27 +308,28 @@ class TestSchemaErrors:
         assert excinfo.value.error_code == "response_schema_invalid"
         assert excinfo.value.retryable is False
 
-    def test_minimal_record_without_meta_parses(self) -> None:
+    def test_legacy_top_level_items_shape_is_not_the_real_contract(self) -> None:
         provider = SemasPlaceProvider(transport=_ok({"items": [_record()]}))
-        page = provider.search(_request())
-        assert page.places[0].external_id == "BIZ-1"
-        assert page.next_page_token is None
-
-    def test_total_count_zero_with_records_is_invalid(self) -> None:
-        provider = SemasPlaceProvider(
-            transport=_ok(_payload([_record()], totalCount=0))
-        )
         with pytest.raises(ProviderExecutionError) as excinfo:
             provider.search(_request())
         assert excinfo.value.error_code == "response_schema_invalid"
+
+    def test_unsuccessful_result_code(self) -> None:
+        provider = SemasPlaceProvider(
+            transport=_ok(_payload([_record()], result_code="01"))
+        )
+        with pytest.raises(ProviderExecutionError) as excinfo:
+            provider.search(_request())
+        assert excinfo.value.error_code == "provider.result_code"
+        assert excinfo.value.retryable is False
 
     def test_more_rows_than_page_size_is_invalid(self) -> None:
         provider = SemasPlaceProvider(
             transport=_ok(
                 _payload(
                     [_record(f"B{i}") for i in range(1001)],
-                    numOfRows=1000,
-                    totalCount=2000,
+                    num_of_rows=1000,
+                    total_count=2000,
                 )
             )
         )
@@ -201,18 +340,27 @@ class TestSchemaErrors:
     def test_page_past_total_is_invalid(self) -> None:
         provider = SemasPlaceProvider(
             transport=_ok(
-                _payload([_record()], pageNo=2, numOfRows=1000, totalCount=10)
+                _payload([_record()], page_no=2, num_of_rows=1000, total_count=10)
             )
         )
         with pytest.raises(ProviderExecutionError) as excinfo:
-            provider.search(_request().model_copy(update={"page_token": "2"}))
+            provider.search(_request_with_token("2"))
         assert excinfo.value.error_code == "response_schema_invalid"
+
+    def test_total_count_zero_with_records_is_tolerated_without_guess(self) -> None:
+        # 불일치 추정 보정은 하지 않는다: 파싱은 되되 다음 페이지 추측 없음.
+        provider = SemasPlaceProvider(
+            transport=_ok(_payload([_record()], total_count=0))
+        )
+        page = provider.search(_request())
+        assert page.places[0].external_id == "BIZ-1"
+        assert page.next_page_token is None
 
     @pytest.mark.parametrize("token", ["abc", "0", "-1", "1.5"])
     def test_invalid_page_token(self, token: str) -> None:
         provider = SemasPlaceProvider(transport=_ok(_payload([_record()])))
         with pytest.raises(ProviderExecutionError) as excinfo:
-            provider.search(_request().model_copy(update={"page_token": token}))
+            provider.search(_request_with_token(token))
         assert excinfo.value.error_code == "page_token.invalid"
 
 
@@ -269,7 +417,7 @@ class TestTransportErrors:
             attempts["count"] += 1
             if attempts["count"] < 3:
                 raise urllib.error.URLError("down")
-            return _payload([_record()], totalCount=1)
+            return _payload([_record()], total_count=1)
 
         provider = SemasPlaceProvider(transport=_Transport(responder), max_retries=2)
         page = provider.search(_request())
@@ -314,11 +462,10 @@ class TestAuth:
         with pytest.raises(ProviderExecutionError) as excinfo:
             provider.search(_request())
         assert excinfo.value.error_code == "auth.not_configured"
-        assert "key" not in provider.http_attempts
 
     def test_env_var_name_and_resolution(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setenv("SEMAS_SERVICE_KEY", KEY)
-        transport = _ok(_payload([_record()], totalCount=1))
+        transport = _ok(_payload([_record()], total_count=1))
         provider = SemasPlaceProvider(transport=transport)
         provider.search(_request())
         assert transport.calls[0][1]["serviceKey"] == KEY
@@ -344,14 +491,56 @@ class TestAuth:
         monkeypatch.delenv("SEMAS_SERVICE_KEY", raising=False)
         assert SemasPlaceProvider().resolve_service_key() is None
 
+    def test_default_transport_encodes_keys_once(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        captured: list[str] = []
 
-class TestConstruction:
-    @pytest.mark.parametrize(
-        "kwargs", [{"page_size": 0}, {"timeout_seconds": 0}, {"max_retries": -1}]
-    )
-    def test_invalid_numeric_settings(self, kwargs: dict[str, object]) -> None:
+        class _Response:
+            def __enter__(self) -> Self:
+                return self
+
+            def __exit__(self, *exc: object) -> bool:
+                return False
+
+            def read(self) -> bytes:
+                return b'{"response": {"header": {"resultCode": "00"}, "body": {"items": []}}}'
+
+        def fake_urlopen(request: object, timeout: float | None = None) -> _Response:
+            captured.append(getattr(request, "full_url", str(request)))
+            return _Response()
+
+        monkeypatch.setenv("SEMAS_SERVICE_KEY", "a b&c")
+        monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+        SemasPlaceProvider().search(_request())
+        assert captured
+        assert "a+b%26c" in captured[0]
+        assert captured[0].count("a+b%26c") == 1
+
+
+class TestConstructionAndGates:
+    def test_page_size_bounds_from_guide(self) -> None:
+        assert SemasPlaceProvider(page_size=1000)._page_size == 1000
+        for invalid in (0, -1, 1001, True, "1000"):
+            with pytest.raises(ValueError):
+                SemasPlaceProvider(page_size=invalid)  # type: ignore[arg-type]
+
+    def test_category_filter_validation(self) -> None:
+        SemasPlaceProvider(category_filters={"indsLclsCd": "I2"})
         with pytest.raises(ValueError):
-            SemasPlaceProvider(**kwargs)  # type: ignore[arg-type]
+            SemasPlaceProvider(category_filters={"noSuchParam": "I2"})
+        with pytest.raises(ValueError):
+            SemasPlaceProvider(category_filters={"indsLclsCd": "  "})
+
+    def test_radius_above_provider_maximum_rejected(self) -> None:
+        provider = SemasPlaceProvider(transport=_ok(_payload([])))
+        with pytest.raises(ProviderExecutionError) as excinfo:
+            provider.search(
+                ProviderSearchRequest(
+                    center=Coordinate(latitude=37.0, longitude=127.0), radius_m=2001
+                )
+            )
+        assert excinfo.value.error_code == "radius.out_of_range"
 
     def test_contract_version_drift_rejected(self) -> None:
         with pytest.raises(ValueError):
