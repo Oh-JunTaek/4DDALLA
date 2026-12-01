@@ -10,13 +10,17 @@
   (policy_id 등)·원본 전체 데이터·비밀정보 비노출** — 전용 빌더로만 직렬화한다.
 - **STORAGE ≠ DISPLAY**: 저장 게이트와 별개로 조회수 시점 표시 정책을 확인한다.
 - 제품 정책(할인 전용 기본 화면)과 무관한 **개발/운영 검증용** — 사용자 할인 지도에
-  공개하지 않는다; '할인 중' 등 행사 표현 없음.
+  공개하지 않는다; '할인 중' 등 행사 표현 없음. 기본은 **경로 미등록(비활성화)** 이며
+  명시적 개발 모드(``4DDALLA_STORES_API_ENABLED=1``)에서만 앱에 마운트한다(외부
+  공개 방지).
 - 반경은 제품 기본값 800/1 000 m만 허용(그 외 422), 거리 오름차순, limit 상한.
 - 페이지네이션은 v1 범위 밖(제한 결과 개수 cap)으로 둔다.
+- 업종 필터·매장 중복 제거는 개수 제한보다 먼저 적용한다.
 """
 
 from __future__ import annotations
 
+import os
 from typing import Annotated, Any
 from uuid import UUID
 
@@ -33,6 +37,16 @@ router = APIRouter(prefix="/api/v1", tags=["stores-dev"])
 
 _LIMIT_DEFAULT = 50
 _LIMIT_MAX = 200
+
+#: 개발/운영 검증용 조회 API 의 명시적 활성화 스위치(기본 차단). 값을 꺼낸 뒤
+#: 값을 출력하지 않고 불리언만 쓴다.
+STORES_API_ENABLED_ENV = "4DDALLA_STORES_API_ENABLED"
+_TRUTHY = frozenset({"1", "true", "yes", "on"})
+
+
+def stores_api_enabled() -> bool:
+    """명시적 개발 모드인가(기본 False — 경로 미등록/비노출)."""
+    return os.environ.get(STORES_API_ENABLED_ENV, "").strip().lower() in _TRUTHY
 
 
 def _radius_ok(value: int) -> int:
@@ -117,9 +131,8 @@ def list_stores(
         center_longitude=center_longitude,
         radius_m=radius_m,
         limit=limit,
+        category=category,
     )
-    if category is not None:
-        views = [view for view in views if view.category == category]
     return {
         "center": {"latitude": center_latitude, "longitude": center_longitude},
         "radius_m": radius_m,

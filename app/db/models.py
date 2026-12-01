@@ -343,8 +343,12 @@ class DataSourcePolicy(Base):
 
 
 class DataSourcePolicyPurpose(Base):
-    """One purpose's decision within a policy version (normalized; no
-    per-purpose free text masquerading as a verdict)."""
+    """한 정책 버전의 **목적별** 결정. 기본키 ``(policy_id, purpose)``.
+
+    정책 버전 안에서 목적(저장·표시·가공 등)은 서로 독립적으로 판정되므로 한
+    버전에 여러 목적 행을 가질 수 있다. 목적 행 부재 = 기본 거부. 값은 보관
+    안정 계약 토큰이며 한국어 표기는 설명일 뿐 값 텍스트가 아니다.
+    """
 
     __tablename__ = "data_usage_policy_purposes"
 
@@ -353,15 +357,9 @@ class DataSourcePolicyPurpose(Base):
         sa.ForeignKey("data_usage_policies.id", ondelete="RESTRICT"),
         primary_key=True,
     )
-    purpose: Mapped[str] = mapped_column(sa.Text(), nullable=False)
+    purpose: Mapped[str] = mapped_column(sa.Text(), nullable=False, primary_key=True)
     allowed: Mapped[bool] = mapped_column(sa.Boolean(), nullable=False)
     note: Mapped[str | None] = mapped_column(sa.Text(), nullable=True)
-
-    __table_args__ = (
-        sa.UniqueConstraint(
-            "policy_id", "purpose", name="uq_policy_purposes_policy_purpose"
-        ),
-    )
 
 
 class ProviderPlaceRef(Base):

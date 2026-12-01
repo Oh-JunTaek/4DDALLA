@@ -8,7 +8,7 @@ Physical model and documented decisions: ``Docs/P2-STORE-05-physical-model.md``.
 ``SERVICE_DISPLAY`` 정책 확인을 따로 요구한다.
 """
 
-from .read import StoreView, find_stores_within
+from .read import StoreView, find_stores_within, get_store_view
 from .service import (
     ERROR_PERSIST,
     SKIP_CANDIDATE_DISPLAY_ONLY,
@@ -43,6 +43,7 @@ __all__ = [
     "StoreStorage",
     "StoreView",
     "find_stores_within",
+    "get_store_view",
     "plan_candidate",
     "select_storage_policy",
 ]

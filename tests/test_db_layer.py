@@ -108,8 +108,9 @@ _DOMAIN_TABLES = frozenset(
     {"brands", "stores", "store_aliases", "sources", "source_links", "source_evidence"}
 )
 # P2-STORE-05 governance/storage tables (alembic revision 003; 004 adds nullable
-# observation-detail columns), tracked so the isolated round-trip can assert the
-# released head includes them and a 001 downgrade does not.
+# observation-detail columns; 005 makes the policy-purpose natural key composite),
+# tracked so the isolated round-trip can assert the released head includes them
+# and a 001 downgrade does not.
 _GOVERNANCE_TABLES = frozenset(
     {
         "data_providers",
@@ -696,14 +697,15 @@ def _isolated_roundtrip(database_url: str, monkeypatch: pytest.MonkeyPatch) -> s
         # phased verification against the released chain: 001 creates the
         # verification probe; 002 drops it and creates the six domain tables;
         # 003 (P2-STORE-05) adds the governance/storage tables; 004 adds the
-        # nullable observation-detail columns; the 001 downgrade restores the probe
-        # shape (schema only, no row recovery)
+        # nullable observation-detail columns; 005 makes the policy-purpose
+        # natural key composite (policy_id, purpose); the 001 downgrade restores
+        # the probe shape (schema only, no row recovery)
         command.upgrade(config, "001")
         state = _isolated_schema_state(target_url)
         assert state == (True, frozenset(), "001", frozenset())
         command.upgrade(config, "head")
         state = _isolated_schema_state(target_url)
-        assert state == (False, _DOMAIN_TABLES, "004", _GOVERNANCE_TABLES)
+        assert state == (False, _DOMAIN_TABLES, "005", _GOVERNANCE_TABLES)
         command.downgrade(config, "001")
         assert _isolated_schema_state(target_url) == (
             True,
@@ -715,7 +717,7 @@ def _isolated_roundtrip(database_url: str, monkeypatch: pytest.MonkeyPatch) -> s
         assert _isolated_schema_state(target_url) == (
             False,
             _DOMAIN_TABLES,
-            "004",
+            "005",
             _GOVERNANCE_TABLES,
         )
         _assert_constraints_enforced(target_url)

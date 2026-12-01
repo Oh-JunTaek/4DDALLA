@@ -20,6 +20,7 @@ from pathlib import Path
 import pytest
 import sqlalchemy as sa
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.contracts.enums import (
@@ -49,6 +50,7 @@ from app.storage import (
     SaveReport,
     StoreStorage,
     find_stores_within,
+    get_store_view,
     plan_candidate,
     select_storage_policy,
 )
@@ -313,6 +315,7 @@ def _candidate(
     external_id: str,
     *,
     data_use: DataUseRights = DataUseRights.STORE_ALLOWED,
+    category: str = "카페",
     dataset: str | None = None,
     provider: str | None = None,
     latitude: float = 37.5,
@@ -328,7 +331,7 @@ def _candidate(
                 provider_id=provider or _provider_code(), external_id=external_id
             ),
         ),
-        source_category="카페",
+        source_category=category,
         dataset_identifier=dataset,
         data_use=data_use,
         approx_distance_m=0,
@@ -838,6 +841,330 @@ class TestLiveStoreStorage:
             session.close()
             engine.dispose()
 
+    @pytest.mark.skipif(not DATABASE_URL, reason="DATABASE_URL not set (live tier)")
+    def test_read_gate_allows_multi_purpose_single_version(self) -> None:
+        # A.1/A.2: 한 버전에 STORAGE·SERVICE_DISPLAY 동시 결정 + 조회 게이트가
+        # 공통 판정(목적만 다름)을 쓴다.
+        engine = create_db_engine(DATABASE_URL)
+        session = Session(engine)
+        try:
+            provider, _ = _seed(
+                session,
+                purposes=(("STORAGE", True), ("SERVICE_DISPLAY", True)),
+            )
+            StoreStorage(session).store(
+                StoreDiscoveryResult(
+                    region_id="live-test",
+                    radius_m=800,
+                    status=ExecutionStatus.SUCCESS,
+                    candidates=[
+                        _candidate(
+                            "multi", "ext-multi", provider=provider.provider_code
+                        )
+                    ],
+                ),
+                batch_id="b-multi",
+                collected_at=_NOW,
+                processed_at=_NOW,
+                commit=False,
+            )
+            views = find_stores_within(
+                session,
+                center_latitude=37.5,
+                center_longitude=127.1,
+                radius_m=1.0,
+                at=_NOW,
+            )
+            assert [v.display_name for v in views] == ["multi"]
+            assert get_store_view(session, views[0].store_id, at=_NOW) is not None
+        finally:
+            session.rollback()
+            session.close()
+            engine.dispose()
+
+    @pytest.mark.skipif(not DATABASE_URL, reason="DATABASE_URL not set (live tier)")
+    def test_read_gate_storage_only_blocks_display(self) -> None:
+        engine = create_db_engine(DATABASE_URL)
+        session = Session(engine)
+        try:
+            provider, _ = _seed(
+                session,
+                purposes=(("STORAGE", True), ("SERVICE_DISPLAY", False)),
+            )
+            report = StoreStorage(session).store(
+                StoreDiscoveryResult(
+                    region_id="live-test",
+                    radius_m=800,
+                    status=ExecutionStatus.SUCCESS,
+                    candidates=[
+                        _candidate("s-only", "ext-s", provider=provider.provider_code)
+                    ],
+                ),
+                batch_id="b-sonly",
+                collected_at=_NOW,
+                processed_at=_NOW,
+                commit=False,
+            )
+            assert report.persisted == 1  # 저장 게이트 통과
+            assert (
+                find_stores_within(
+                    session,
+                    center_latitude=37.5,
+                    center_longitude=127.1,
+                    radius_m=1.0,
+                    at=_NOW,
+                )
+                == []
+            )  # 표시 게이트는 별개 판정
+        finally:
+            session.rollback()
+            session.close()
+            engine.dispose()
+
+    @pytest.mark.skipif(not DATABASE_URL, reason="DATABASE_URL not set (live tier)")
+    def test_read_blocks_when_current_version_denies(self) -> None:
+        # A.2: 과거 관측 + 과거 허용 버전이 있어도 조회 시점 적용 버전이
+        # 금지면 그 관측은 노출되지 않는다(과거 버전 회귀 금지).
+        engine = create_db_engine(DATABASE_URL)
+        session = Session(engine)
+        try:
+            provider, policy = _seed(
+                session,
+                purposes=(("STORAGE", True), ("SERVICE_DISPLAY", True)),
+            )
+            policy.effective_to = datetime(
+                2026, 12, 1, tzinfo=UTC
+            )  # v1은 조회 시점에 만료
+            policy2 = models.DataSourcePolicy(
+                provider_id=provider.id,
+                dataset_identifier=None,
+                policy_version=2,
+                basis_url="https://example.invalid/policy-v2",
+                checked_at=_NOW,
+                effective_from=datetime(2026, 12, 1, tzinfo=UTC),
+            )
+            session.add(policy2)
+            session.flush()
+            session.add(
+                models.DataSourcePolicyPurpose(
+                    policy_id=policy2.id,
+                    purpose=PolicyPurpose.SERVICE_DISPLAY.value,
+                    allowed=False,
+                )
+            )
+            StoreStorage(session).store(
+                StoreDiscoveryResult(
+                    region_id="live-test",
+                    radius_m=800,
+                    status=ExecutionStatus.SUCCESS,
+                    candidates=[
+                        _candidate("v2", "ext-v2", provider=provider.provider_code)
+                    ],
+                ),
+                batch_id="b-v2",
+                collected_at=_NOW,
+                processed_at=_NOW,
+                commit=False,
+            )
+            blocked = find_stores_within(
+                session,
+                center_latitude=37.5,
+                center_longitude=127.1,
+                radius_m=1.0,
+                at=datetime(2026, 12, 2, 12, 0, tzinfo=UTC),
+            )
+            assert blocked == []
+        finally:
+            session.rollback()
+            session.close()
+            engine.dispose()
+
+    @pytest.mark.skipif(not DATABASE_URL, reason="DATABASE_URL not set (live tier)")
+    def test_read_blocks_inactive_provider(self) -> None:
+        engine = create_db_engine(DATABASE_URL)
+        session = Session(engine)
+        try:
+            provider = models.DataSource(
+                provider_code=_provider_code(), name="inactive", status="INACTIVE"
+            )
+            session.add(provider)
+            session.flush()
+            policy = models.DataSourcePolicy(
+                provider_id=provider.id,
+                dataset_identifier=None,
+                policy_version=1,
+                basis_url="https://example.invalid/display-policy",
+                checked_at=_NOW,
+            )
+            session.add(policy)
+            session.flush()
+            session.add(
+                models.DataSourcePolicyPurpose(
+                    policy_id=policy.id,
+                    purpose=PolicyPurpose.SERVICE_DISPLAY.value,
+                    allowed=True,
+                )
+            )
+            _manual_observation(session, provider, policy)
+            assert (
+                find_stores_within(
+                    session,
+                    center_latitude=37.5,
+                    center_longitude=127.1,
+                    radius_m=1000.0,
+                    at=_NOW,
+                )
+                == []
+            )
+        finally:
+            session.rollback()
+            session.close()
+            engine.dispose()
+
+    @pytest.mark.skipif(not DATABASE_URL, reason="DATABASE_URL not set (live tier)")
+    def test_same_collected_at_is_selected_deterministically(self) -> None:
+        engine = create_db_engine(DATABASE_URL)
+        session = Session(engine)
+        try:
+            provider, policy = _display_policy(session)
+            _manual_observation(session, provider, policy)
+            store = session.scalar(select(models.Store))
+            ref = session.scalar(select(models.ProviderPlaceRef))
+            session.add_all(
+                [
+                    models.PlaceObservation(
+                        ref_id=ref.id,
+                        batch_id="b-dup-1",
+                        source=ObservationSource.OFFICIAL_API.value,
+                        policy_id=policy.id,
+                        collected_at=_NOW,
+                        display_name="지점 B",
+                    ),
+                    models.PlaceObservation(
+                        ref_id=ref.id,
+                        batch_id="b-dup-2",
+                        source=ObservationSource.OFFICIAL_API.value,
+                        policy_id=policy.id,
+                        collected_at=_NOW,
+                        display_name="지점 C",
+                    ),
+                ]
+            )
+            session.flush()
+            rows = list(
+                session.scalars(
+                    select(models.PlaceObservation).where(
+                        models.PlaceObservation.ref_id == ref.id,
+                        models.PlaceObservation.collected_at == _NOW,
+                    )
+                )
+            )
+            expected = max(
+                rows, key=lambda obs: (obs.collected_at, obs.batch_id, obs.id)
+            ).display_name
+            first = get_store_view(session, store.id, at=_NOW)
+            second = get_store_view(session, store.id, at=_NOW)
+            assert first is not None and second is not None
+            assert first.display_name == second.display_name == expected
+        finally:
+            session.rollback()
+            session.close()
+            engine.dispose()
+
+    @pytest.mark.skipif(not DATABASE_URL, reason="DATABASE_URL not set (live tier)")
+    def test_category_filter_applies_before_limit(self) -> None:
+        # A.3: 업종 필터·중복 제거가 결과 개수 제한보다 먼저.
+        engine = create_db_engine(DATABASE_URL)
+        session = Session(engine)
+        try:
+            provider, _ = _seed(
+                session,
+                purposes=(("STORAGE", True), ("SERVICE_DISPLAY", True)),
+            )
+            offsets = (
+                ("ext-cafe-1", "카페", 100),
+                ("ext-bunsik-1", "분식", 200),
+                ("ext-cafe-2", "카페", 300),
+                ("ext-bakery-1", "베이커리", 400),
+            )
+            candidates = [
+                _candidate(
+                    f"{category} {ext}",
+                    ext,
+                    provider=provider.provider_code,
+                    category=category,
+                    latitude=37.5 + meters / 111195.0,
+                )
+                for ext, category, meters in offsets
+            ]
+            StoreStorage(session).store(
+                StoreDiscoveryResult(
+                    region_id="live-test",
+                    radius_m=800,
+                    status=ExecutionStatus.SUCCESS,
+                    candidates=candidates,
+                ),
+                batch_id="cat-filter",
+                collected_at=_NOW,
+                processed_at=_NOW,
+                commit=False,
+            )
+            bakery = find_stores_within(
+                session,
+                center_latitude=37.5,
+                center_longitude=127.1,
+                radius_m=1000.0,
+                at=_NOW,
+                category="베이커리",
+                limit=1,
+            )
+            assert [v.category for v in bakery] == ["베이커리"]
+            nearest = find_stores_within(
+                session,
+                center_latitude=37.5,
+                center_longitude=127.1,
+                radius_m=1000.0,
+                at=_NOW,
+                limit=1,
+            )
+            assert [v.category for v in nearest] == ["카페"]
+        finally:
+            session.rollback()
+            session.close()
+            engine.dispose()
+
+    @pytest.mark.skipif(not DATABASE_URL, reason="DATABASE_URL not set (live tier)")
+    def test_purpose_rows_reject_duplicate_within_version(self) -> None:
+        engine = create_db_engine(DATABASE_URL)
+        session = Session(engine)
+        try:
+            _, policy = _seed(session)
+            session.add(
+                models.DataSourcePolicyPurpose(
+                    policy_id=policy.id,
+                    purpose=PolicyPurpose.SERVICE_DISPLAY.value,
+                    allowed=True,
+                )
+            )
+            session.flush()
+            rejected = True
+            try:
+                session.add(
+                    models.DataSourcePolicyPurpose(
+                        policy_id=policy.id,
+                        purpose=PolicyPurpose.SERVICE_DISPLAY.value,
+                        allowed=False,
+                    )
+                )
+                session.flush()
+            except IntegrityError:
+                rejected = False
+            assert rejected is False
+        finally:
+            session.rollback()
+            session.close()
+            engine.dispose()
+
 
 class TestStructuralConstraints:
     def _table(self, name: str) -> sa.Table:
@@ -862,10 +1189,33 @@ class TestStructuralConstraints:
             "provider_place_refs",
             "place_observations",
         ):
-            pk = next(
+            pk_columns = [
                 column for column in self._table(name).columns if column.primary_key
-            )
-            assert isinstance(pk.type, PGUUID), name
+            ]
+            assert pk_columns, name
+            if name == "data_usage_policy_purposes":
+                # 복합 키: id(uuid) + purpose(text)
+                assert isinstance(pk_columns[0].type, PGUUID)
+                assert not isinstance(pk_columns[1].type, PGUUID)
+            else:
+                assert all(isinstance(column.type, PGUUID) for column in pk_columns), (
+                    name
+                )
+
+    def test_policy_purpose_composite_primary_key(self) -> None:
+        # A.1: 정책 버전당 목적 1개(PK=policy_id) → (policy_id, purpose). 중복
+        # 방지는 복합 PK가 담당하며 별도 단위 제약을 두지 않는다.
+        table = self._table("data_usage_policy_purposes")
+        assert {column.name for column in table.primary_key.columns} == {
+            "policy_id",
+            "purpose",
+        }
+        uniques = {
+            tuple(column.name for column in constraint.columns)
+            for constraint in table.constraints
+            if isinstance(constraint, sa.UniqueConstraint)
+        }
+        assert ("policy_id", "purpose") not in uniques
 
     def test_provider_ref_unique_provider_external(self) -> None:
         unique = {

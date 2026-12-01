@@ -39,7 +39,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from uuid import UUID
 
-from sqlalchemy import exists, or_, select
+from sqlalchemy import exists, select
 from sqlalchemy.orm import Session
 
 from app.contracts.enums import DataUseRights, ObservationSource, PolicyPurpose
@@ -49,6 +49,7 @@ from app.discovery.contracts import (
     StoreCandidate,
     StoreDiscoveryResult,
 )
+from app.storage import policy as _policy
 
 __all__ = [
     "ERROR_PERSIST",
@@ -71,20 +72,35 @@ __all__ = [
     "select_storage_policy",
 ]
 
-_STORAGE_PURPOSE = PolicyPurpose.STORAGE.value
-
 # 안정성 코드(구조화; 민감정보 없음)
 SKIP_RIGHTS = "rights.unconfirmed"  # 레거시 상수: 계획 함수 차단 사유와 호환
 SKIP_CANDIDATE_UNCONFIRMED = "rights.candidate_unconfirmed"
 SKIP_CANDIDATE_DISPLAY_ONLY = "rights.candidate_display_only"
 SKIP_CANDIDATE_NOT_STORABLE = "rights.candidate_not_storable"
-SKIP_POLICY_UNAVAILABLE = "policy.unavailable"
-SKIP_POLICY_AMBIGUOUS = "policy.ambiguous"
-SKIP_POLICY_DENIED = "policy.purpose_denied"
-SKIP_PROVIDER = "provider.unregistered"
-SKIP_PROVIDER_INACTIVE = "provider.inactive"
-SKIP_PROVIDER_AMBIGUOUS = "provider.ambiguous"
 ERROR_PERSIST = "persist.failed"
+
+# 재노출(호환): 정의는 ``app.storage.policy`` (단일 진실원).
+SKIP_POLICY_UNAVAILABLE = _policy.SKIP_POLICY_UNAVAILABLE
+SKIP_POLICY_AMBIGUOUS = _policy.SKIP_POLICY_AMBIGUOUS
+SKIP_POLICY_DENIED = _policy.SKIP_POLICY_DENIED
+SKIP_PROVIDER = _policy.SKIP_PROVIDER
+SKIP_PROVIDER_INACTIVE = _policy.SKIP_PROVIDER_INACTIVE
+SKIP_PROVIDER_AMBIGUOUS = _policy.SKIP_PROVIDER_AMBIGUOUS
+
+#: 호환 별칭 — 이제 판정 단일 진실원은 ``app.storage.policy``.
+_ApplicablePolicy = _policy.ApplicablePolicy
+
+
+def select_storage_policy(
+    policies: Sequence[_ApplicablePolicy],
+) -> tuple[UUID | None, str | None]:
+    """저장 허용 정책 확정(호환 래퍼). 판정은 ``policy.resolve_purpose``.
+
+    - 빈 목록 → (None, ``policy.unavailable``).
+    - 서로 다른 (데이터셋 범위, 버전) 동시 적용 → 모호성 차단.
+    - 단일 버전: ``STORAGE`` 명시 True면 (id, None), False·행 부재면 거부.
+    """
+    return _policy.resolve_purpose(policies, PolicyPurpose.STORAGE)
 
 
 class SaveDisposition:
@@ -153,41 +169,6 @@ class SaveReport:
         return self.created + self.updated
 
 
-@dataclass(frozen=True, slots=True)
-class _ApplicablePolicy:
-    """정책 선택의 순수 입력: 호출자가 범위·적용창을 이미 확정한 정책 버전들."""
-
-    policy_id: UUID
-    dataset_identifier: str | None
-    policy_version: int
-    purposes: tuple[tuple[str, bool], ...]
-
-
-def select_storage_policy(
-    policies: Sequence[_ApplicablePolicy],
-) -> tuple[UUID | None, str | None]:
-    """적용 가능한 정책 목록에서 저장 허용 정책 확정(순수 함수, DB-free).
-
-    - 빈 목록 → (None, ``policy.unavailable``): 미확인·만료·미래 효력·범위
-      불일치로 적용 가능한 정책이 없다는 뜻.
-    - 서로 다른 (데이터셋 범위, 버전)이 동시에 적용 가능 → (None,
-      ``policy.ambiguous``): 식별 모호성 기본 차단(어느 쪽이 권위인지 추측 금지).
-    - 단일 버전: 목적별 행에서 STORAGE가 허용 True면 (id, None), 명시 False거나
-      행 부재(기본 거부)면 (None, ``policy.purpose_denied``).
-    """
-    if not policies:
-        return None, SKIP_POLICY_UNAVAILABLE
-    signatures = {
-        (policy.dataset_identifier, policy.policy_version) for policy in policies
-    }
-    if len(signatures) > 1:
-        return None, SKIP_POLICY_AMBIGUOUS
-    purposes = dict(policies[0].purposes)
-    if purposes.get(_STORAGE_PURPOSE) is True:
-        return policies[0].policy_id, None
-    return None, SKIP_POLICY_DENIED
-
-
 class StoreStorage:
     """저장 서비스 — 후보 단위 SAVEPOINT + 세션 단위 최종 커밋.
 
@@ -220,57 +201,14 @@ class StoreStorage:
         provider_id: UUID,
         dataset_identifier: str | None,
         at: datetime,
-    ) -> list[_ApplicablePolicy]:
-        """범위·적용창을 통과한 정책 버전 목록(모호성 판정은 순수 함수)."""
-        conditions = [
-            models.DataSourcePolicy.provider_id == provider_id,
-            or_(
-                models.DataSourcePolicy.effective_from.is_(None),
-                models.DataSourcePolicy.effective_from <= at,
-            ),
-            or_(
-                models.DataSourcePolicy.effective_to.is_(None),
-                models.DataSourcePolicy.effective_to > at,
-            ),
-        ]
-        if dataset_identifier is None:
-            conditions.append(models.DataSourcePolicy.dataset_identifier.is_(None))
-        else:
-            conditions.append(
-                or_(
-                    models.DataSourcePolicy.dataset_identifier.is_(None),
-                    models.DataSourcePolicy.dataset_identifier == dataset_identifier,
-                )
-            )
-        policies = list(
-            self._session.scalars(
-                select(models.DataSourcePolicy).where(*conditions)
-            ).all()
+    ) -> list[_policy.ApplicablePolicy]:
+        """범위·적용창을 통과한 정책 버전 목록(모호성 판정은 resolve_purpose)."""
+        return _policy.load_applicable_policies(
+            self._session,
+            provider_id=provider_id,
+            dataset_identifier=dataset_identifier,
+            at=at,
         )
-        if not policies:
-            return []
-        purposes_by_policy: dict[UUID, list[tuple[str, bool]]] = {}
-        for policy_id, purpose, allowed in self._session.execute(
-            select(
-                models.DataSourcePolicyPurpose.policy_id,
-                models.DataSourcePolicyPurpose.purpose,
-                models.DataSourcePolicyPurpose.allowed,
-            ).where(
-                models.DataSourcePolicyPurpose.policy_id.in_(
-                    [policy.id for policy in policies]
-                )
-            )
-        ).all():
-            purposes_by_policy.setdefault(policy_id, []).append((purpose, allowed))
-        return [
-            _ApplicablePolicy(
-                policy_id=policy.id,
-                dataset_identifier=policy.dataset_identifier,
-                policy_version=policy.policy_version,
-                purposes=tuple(sorted(purposes_by_policy.get(policy.id, ()))),
-            )
-            for policy in policies
-        ]
 
     def _existing_store(self, provider_id: UUID, external_id: str) -> UUID | None:
         row = self._session.execute(
@@ -361,12 +299,13 @@ class StoreStorage:
         ) -> tuple[UUID | None, str | None]:
             key = (provider_id, dataset_identifier)
             if key not in policy_cache:
-                decision = select_storage_policy(
-                    self._applicable_policies(
-                        provider_id, dataset_identifier, process_time
-                    )
+                policy_cache[key] = _policy.resolve_policy(
+                    self._session,
+                    provider_id=provider_id,
+                    dataset_identifier=dataset_identifier,
+                    at=process_time,
+                    purpose=PolicyPurpose.STORAGE,
                 )
-                policy_cache[key] = decision
             return policy_cache[key]
 
         for candidate in result.candidates:

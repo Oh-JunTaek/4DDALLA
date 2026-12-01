@@ -34,6 +34,18 @@ def test_routes_registered() -> None:
     assert "/api/v1/stores/{store_id}" in paths
 
 
+def test_stores_api_disabled_by_default(monkeypatch: pytest.MonkeyPatch) -> None:
+    # 식별 가능한 개발 모드 스위치(기본 차단).
+    from app.stores_api import STORES_API_ENABLED_ENV, stores_api_enabled
+
+    monkeypatch.delenv(STORES_API_ENABLED_ENV, raising=False)
+    assert stores_api_enabled() is False
+    monkeypatch.setenv(STORES_API_ENABLED_ENV, "1")
+    assert stores_api_enabled() is True
+    monkeypatch.setenv(STORES_API_ENABLED_ENV, "0")
+    assert stores_api_enabled() is False
+
+
 def test_list_validation_errors_without_database(client: TestClient) -> None:
     from app.stores_api import _check_list_query
 

@@ -19,6 +19,7 @@ from app.db.dependencies import (
 )
 from app.db.errors import DatabaseConfigurationError, DatabaseUnavailableError
 from app.stores_api import router as stores_router
+from app.stores_api import stores_api_enabled
 
 app = FastAPI(
     title="4 DDALLA API",
@@ -26,13 +27,18 @@ app = FastAPI(
     description=(
         "Bootstrap baseline: /health plus read-only development store-inspection "
         "endpoints (/api/v1/stores*) used only for development/operations "
-        "verification — not a user-facing catalogue."
+        "verification — not a user-facing catalogue. Those endpoints are mounted "
+        "only in explicit dev mode (env 4DDALLA_STORES_API_ENABLED=1); by default "
+        "the paths are absent."
     ),
 )
 
 app.add_exception_handler(DatabaseUnavailableError, database_unavailable_handler)
 app.add_exception_handler(DatabaseConfigurationError, database_configuration_handler)
-app.include_router(stores_router)
+
+# 개발/운영 검증용 매장 조회는 기본 비노출: 명시적 개발 모드에서만 마운트한다.
+if stores_api_enabled():
+    app.include_router(stores_router)
 
 
 @app.get("/health")
