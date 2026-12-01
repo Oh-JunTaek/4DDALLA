@@ -27,24 +27,26 @@
   않는다.** 실제 예산·동시성 수치는 조사·승인 전 임의 설정 금지.
 - 원천 데이터 갱신주기: 문서 '분기별' 표기(사용자 확인과 정합).
 
-JSON의 정확한 래핑·자료형은 **별도 실측 검증 대상**으로 유지한다: 이 어댑터의
-파서는 가이드 XML 구조에 대응하는 매핑 형태(``response.header``/``response.body``)
-를 합성 테스트에서 다루며, 그 외 형상은 추측 없이 ``response_schema_invalid``로
-정규화한다. 기존 최상위 ``items`` 기반 파서는 합성 픽스처 전용이며 실제 명세로
-취급하지 않는다.
+JSON의 래핑·자료형: 사용자가 공식 포털 미리보기에서 확인한 실측 구조는
+최상위 ``header``/``body`` 분리형이며 ``body.items``는 배열이다(본 어댑터는
+실측 형상과, 가이드 XML 구조에 대응하는 매핑 형태
+``response.header``/``response.body``·``{"item": [...]}``를 모두 수용한다).
+그 외 형상은 추측 없이 ``response_schema_invalid``로 정규화한다. 파서 이전
+최상위 ``items`` 전용 처리는 합성 픽스처 흐름을 넘지 않는다.
 
 원칙:
 
 - 미확인 명세는 추정으로 메우지 않는다: 합성 픽스처가 가정한 응답 모양이
   아니거나 필수 필드가 없으면 ``response_schema_invalid``/``response.json_invalid``
   로 정규화하고 자동 보정하지 않는다.
-- ServiceKey는 환경변수 ``SEMAS_SERVICE_KEY``에서만 온다. 키 값·키가 박힌 URL은
-  예외/로그/이슈 텍스트 어디에도 남기지 않는다(메시지 일반화).
+- ServiceKey는 환경변수 ``SEMAS_SERVICE_KEY``에서만 오며, 값이 이미 인코딩된
+  형태이면 전송 경계의 단일 인코딩 지점에서 1회만 적용되도록 정규화한다. 키
+  값·키가 박힌 URL은 예외/로그/이슈 텍스트 어디에도 남기지 않는다(메시지 일반화).
 - 기본 ``data_use``는 ``DataUseRights.UNKNOWN``이다 → 엔진이 권리 미확인으로
   차단·이슈 기록. 이용 권한 확인·정책 등록 전에는 후보를 내보내지 않는다.
 - 재시도 기본값은 보수적 0회. HTTP 시도·재시도 횟수는 발생 건마다 계측·노출한다.
-- 이 티켓은 실제 호출을 하지 않는다: 기본 전송 계층(stdlib)은 존재하되
-  네트워크 사용은 금지이며, 테스트는 주입 transport로 대체한다.
+- 이 티켓의 진단 호출은 승인된 경우에만 실행하며, 전송 계층(stdlib urllib)은
+  주입 transport 테스트와 분리해 운용한다.
 """
 
 from __future__ import annotations
@@ -52,6 +54,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import re
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -131,6 +134,26 @@ _BUDGET_EXHAUSTED_MESSAGE = "place-provider call budget exhausted"
 _SERVICE_KEY_MISSING_MESSAGE = "place-provider service key not configured"
 _SCHEMA_ERROR_MESSAGE = "place-provider response failed schema validation"
 _PROVIDER_RESULT_MESSAGE = "place-provider returned an unsuccessful result code"
+
+#: Percent-escape marker used only to recognise an already URL-encoded key; the
+#: value itself is never observed outside this function.
+_PERCENT_ESCAPE_RE = re.compile(r"%[0-9A-Fa-f]{2}")
+
+
+def _normalize_service_key(value: str) -> str:
+    """Return the configured key in raw form so the transport encodes once.
+
+    공공데이터포털은 같은 인증키를 '이미 인코딩된 형태'(Encoding)와 '원시'
+    형태(Decoding) 두 종류로 안내한다. 설정값이 이미 인코딩된 형태이면 전송
+    경계의 단일 인코딩 단계에서 한 번 더 인코딩되어 키가 달라지고 403 계열
+    인증 실패로 이어질 수 있으므로, ``%XX``가 있으면 1회 풀어 원시형으로
+    되돌린 뒤 단일 인코딩 지점에서만 인코딩한다. 원시 키 자체에 ``%XX`` 형태의
+    우연한 문자열이 있으면 오판될 수 있으나, 이는 값의 정확성과 보안
+    요건 사이의 경계 문제이며 로그·예외에는 값 자체를 남기지 않는다.
+    """
+    if _PERCENT_ESCAPE_RE.search(value):
+        value = urllib.parse.unquote(value)
+    return value
 
 
 class _SchemaInvalid(Exception):
@@ -321,9 +344,10 @@ class SemasPlaceProvider:
     def _default_transport(
         self, url: str, params: Mapping[str, str], timeout: float
     ) -> Any:
-        # ``params`` are encoded exactly once here (``urlencode``); a
-        # serviceKey must be the raw value from configuration, never
-        # pre-encoded, to avoid double encoding.
+        # ``params`` are encoded exactly once here (``urlencode``) — the single
+        # encoding point. The ``serviceKey`` value is already normalized to raw
+        # form by ``_normalize_service_key`` above, so a configured value that
+        # arrived pre-encoded is not encoded a second time.
         query = self._encode_params(params)
         request = urllib.request.Request(f"{url}?{query}", method="GET")
         with urllib.request.urlopen(request, timeout=timeout) as response:
@@ -436,28 +460,45 @@ class SemasPlaceProvider:
             retryable=False,
         )
 
-    def _parse_page(
-        self, payload: Any, page_no: int
-    ) -> tuple[tuple[ProviderPlace, ...], str | None]:
-        """가이드 XML 구조 대응 파싱(래핑 실측 전까지의 계약 지점).
+    def _split_message(self, payload: Any) -> tuple[Mapping, Mapping]:
+        """Return (header, body) for the two message layouts accepted here.
 
-        가이드(2026-11-30 확보)의 응답 예시는 ``response/header``
-        (resultCode·resultMsg·stdrYm)와 ``response/body``
-        (items/item·numOfRows·pageNo·totalCount) 구조다. JSON의 정확한 래핑·
-        자료형은 별도 실측 검증 대상이므로 그에 대응하는 매핑 형태만 다루고,
-        그 외 형상·값은 추측 없이 구조 오류로 정규화한다. ``stdrYm``은 월 단위
-        기준년월이며 특정 일자·시각으로 변환하지 않는다(현행 계약이 나르는
-        필드가 아니므로 값 보존은 계약 확장 사안).
+        - 실측(사용자 공식 미리보기 확인): 최상위 ``payload["header"]`` /
+          ``payload["body"]``; ``body["items"]``는 배열.
+        - 가이드 XML 대응 매핑: ``payload["response"]["header"]`` /
+          ``payload["response"]["body"]``; ``body["items"]``는
+          ``{"item": [...]}`` 래퍼.
         """
         if not isinstance(payload, Mapping):
             raise self._schema_error()
-        response = payload.get("response")
-        if not isinstance(response, Mapping):
-            raise self._schema_error()
-        header = response.get("header")
-        body = response.get("body")
+        if "header" in payload or "body" in payload:
+            header = payload.get("header")
+            body = payload.get("body")
+        else:
+            response = payload.get("response")
+            if not isinstance(response, Mapping):
+                raise self._schema_error()
+            header = response.get("header")
+            body = response.get("body")
         if not isinstance(header, Mapping) or not isinstance(body, Mapping):
             raise self._schema_error()
+        return header, body
+
+    def _parse_page(
+        self, payload: Any, page_no: int
+    ) -> tuple[tuple[ProviderPlace, ...], str | None]:
+        """Parse one JSON page (confirmed flat or guide-mapped layout).
+
+        실측 구조와 일치하는 레이아웃은 ``_split_message``가 선두 ``header``/
+        ``body`` 배열에서, 가이드 XML 예시의 JSON 대응물은
+        ``response.header``/``response.body``(``body["items"]``는
+        ``{"item": [...]}`` 래퍼)에서 얻는다. 그 외 형상·값은 추측하지 않고 구조 오류로
+        정규화한다.
+        ``stdrYm``은 월 단위 기준년월의 문자열이며 특정 일자·시각으로
+        변환하지 않는다(현행 계약이 나르는 필드가 아니므로 보존 여부는 계약
+        확장 사안).
+        """
+        header, body = self._split_message(payload)
         result_code = header.get("resultCode")
         if isinstance(result_code, bool) or result_code is None:
             raise self._schema_error()
@@ -573,7 +614,8 @@ class SemasPlaceProvider:
         }
         params.update(self._category_filters)
         if service_key is not None:
-            params[_PARAM["service_key"]] = service_key
+            # Accept both portal key forms; see the encoding boundary above.
+            params[_PARAM["service_key"]] = _normalize_service_key(service_key)
         elif not self._transport:
             # real path without a key: fail fast, structured; nothing invented
             raise ProviderExecutionError(

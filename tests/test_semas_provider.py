@@ -1,13 +1,14 @@
 """DB-free tests for the 소상공인시장진흥공단 place adapter (P2-STORE-05 §8 / P2-STORE-06).
 
-No network access: every call goes through an injected transport. Payloads mirror
-the guide (``Docs/SEMAS_OpenAPI_guide_260805.txt``, 2026-11-30):
-``response/header`` (resultCode·resultMsg·stdrYm) and ``response/body``
-(items/item·numOfRows·pageNo·totalCount). The JSON wrapper is a real-measurement
-item, so tests exercise the translated mapping shape and other shapes must fail
-schema validation loudly — never a guessed remap. The legacy top-level ``items``
-payload predates the guide and is synthetic-fixture-only; it is not treated as
-the real contract.
+No network access: every call goes through an injected transport. Payloads are
+synthetic test data (named places, fake identifiers) exercising both accepted
+layouts: (a) the flat shape confirmed in the portal preview — top-level
+``header``/``body`` with ``body.items`` as an array — and (b) the XML-guide
+mapping shape (``Docs/SEMAS_OpenAPI_guide_260805.txt``, 2026-11-30):
+``response.header``/``response.body`` with ``body.items = {{"item": [...]}}``.
+Unsupported shapes still fail schema validation loudly — never an inferred remap.
+The old bare-top-level-``items`` fixture predates the guide and must remain an
+unsupported shape; header/body presence is what identifies a real message.
 """
 
 from __future__ import annotations
@@ -144,6 +145,41 @@ class TestParsing:
         plain = _ok(_payload([_record()], total_count=1))
         assert SemasPlaceProvider(transport=plain).search(_request()).places
 
+    def test_flat_message_with_items_array(self) -> None:
+        """Portal-preview shape: top-level header/body, items as a list."""
+        payload = {
+            "header": {
+                "description": "소상공인시장진흥공단 반경내 상가업소정보",
+                "columns": ["상가업소번호", "상호명"],
+                "stdrYm": "202609",
+                "resultCode": "00",
+                "resultMsg": "NORMAL SERVICE",
+            },
+            "body": {
+                "items": [_record()],
+                "numOfRows": 10,
+                "pageNo": 1,
+                "totalCount": 3,
+            },
+        }
+        # 1 of 3 raw rows returned on a 10-row request: short page, no next page.
+        page = SemasPlaceProvider(transport=_ok(payload)).search(_request())
+        assert len(page.places) == 1
+        assert page.places[0].external_id == "BIZ-1"
+        assert page.places[0].provider_stated_period == "202609"
+        assert page.next_page_token is None
+
+    def test_empty_optional_strings_are_unconfirmed(self) -> None:
+        transport = _ok(
+            _payload([_record(brchNm="", rdnmAdr=" ", lnoAdr="", flrNo="", hoNo="")])
+        )
+        place = SemasPlaceProvider(transport=transport).search(_request()).places[0]
+        assert place.branch_name is None
+        assert place.road_address is None
+        assert place.jibun_address is None
+        assert place.floor is None
+        assert place.unit is None
+
     def test_category_mapping_is_config_not_guess(self) -> None:
         transport = _ok(_payload([_record(indsSclsCd="CAF-1")]))
         provider = SemasPlaceProvider(
@@ -228,6 +264,9 @@ class TestSchemaErrors:
             {"response": {"header": {"resultCode": "00"}, "body": {"items": "nope"}}},
             {"response": {"header": {"resultCode": "00"}, "body": {"items": 42}}},
             {"response": {"header": {"resultCode": "00"}, "body": {"items": {"x": 1}}}},
+            {"header": {"resultCode": "00"}, "body": {"items": "nope"}},
+            {"header": {"resultCode": "00"}},
+            {"header": {"resultCode": "00"}, "body": {}},
             {"response": {"header": {"resultCode": "00"}, "body": {"items": [42]}}},
             {
                 "response": {
@@ -549,6 +588,46 @@ class TestAuth:
         assert captured
         assert "a+b%26c" in captured[0]
         assert captured[0].count("a+b%26c") == 1
+
+    @pytest.mark.parametrize(
+        ("configured", "once_encoded"),
+        [
+            ("a+b/c", "a%2Bb%2Fc"),
+            ("a%2Bb%2Fc", "a%2Bb%2Fc"),
+        ],
+    )
+    def test_service_key_is_encoded_exactly_once(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        configured: str,
+        once_encoded: str,
+    ) -> None:
+        """Both portal key forms (raw / pre-encoded) end encoded exactly once."""
+        captured: list[str] = []
+
+        class _Response:
+            def __enter__(self) -> Self:
+                return self
+
+            def __exit__(self, *exc: object) -> bool:
+                return False
+
+            def read(self) -> bytes:
+                return b'{"header": {"resultCode": "00"}, "body": {"items": []}}'
+
+        def fake_urlopen(request: object, timeout: float | None = None) -> _Response:
+            captured.append(getattr(request, "full_url", str(request)))
+            return _Response()
+
+        monkeypatch.setenv("SEMAS_SERVICE_KEY", configured)
+        monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+        SemasPlaceProvider(
+            budget=HttpBudget(total_calls=1, max_calls_per_second=100)
+        ).search(_request())
+        assert len(captured) == 1
+        assert once_encoded in captured[0]
+        # A second encoding pass would surface as %25.
+        assert "%25" not in captured[0]
 
 
 class TestCallBudgetAtTransportBoundary:
