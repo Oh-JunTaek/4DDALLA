@@ -15,8 +15,12 @@
 
 from __future__ import annotations
 
+import json
+import os
+import tempfile
 import threading
 import time
+from pathlib import Path
 
 __all__ = ["BUDGET_EXHAUSTED", "BUDGET_NOT_CONFIGURED", "POC_BUDGET_PARAMS", "HttpBudget"]
 
@@ -49,13 +53,18 @@ class HttpBudget:
         max_concurrent: int = 1,
         clock=time.monotonic,
         sleeper=time.sleep,
+        ledger_path: str | os.PathLike | None = None,
+        initial_used: int = 0,
     ) -> None:
         for name, value, minimum in (
             ("total_calls", total_calls, 0),
             ("max_concurrent", max_concurrent, 1),
+            ("initial_used", initial_used, 0),
         ):
             if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
                 raise ValueError(f"{name} must be an int >= {minimum}")
+        if initial_used > total_calls:
+            raise ValueError("initial_used must not exceed total_calls")
         if (
             isinstance(max_calls_per_second, bool)
             or not isinstance(max_calls_per_second, (int, float))
@@ -68,10 +77,27 @@ class HttpBudget:
         self._clock = clock
         self._sleeper = sleeper
         self._lock = threading.Lock()
-        self._used = 0
+        self._ledger_path = None if ledger_path is None else Path(ledger_path)
+        self._used = initial_used
         self._active = 0
         self._window_started = clock()
         self._window_used = 0
+        if self._ledger_path is not None:
+            self._used = self._load_used(self._used)
+        if self._used > self.total:
+            raise ValueError("persisted call usage exceeds total_calls")
+
+    def _load_used(self, fallback: int) -> int:
+        try:
+            payload = json.loads(self._ledger_path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return fallback
+        except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+            raise ValueError(f"budget state file is unreadable: {self._ledger_path}") from exc
+        value = payload.get("used")
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            raise ValueError("budget state used must be a non-negative integer")
+        return value
 
     @property
     def used(self) -> int:
@@ -82,6 +108,32 @@ class HttpBudget:
     def remaining(self) -> int:
         with self._lock:
             return self.total - self._used
+
+    @property
+    def ledger_path(self) -> Path | None:
+        """Optional persistent ledger path (None = accounting is process-local)."""
+        return self._ledger_path
+
+    def _persist(self) -> None:
+        """Flush quota consumption to the local ledger atomically."""
+        if self._ledger_path is None:
+            return
+        payload = {"version": 1, "total_calls": self.total, "used": self._used}
+        directory = self._ledger_path.parent
+        directory.mkdir(parents=True, exist_ok=True)
+        fd, temp_name = tempfile.mkstemp(prefix=".budget-", dir=directory)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                json.dump(payload, handle, ensure_ascii=False, sort_keys=True)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(temp_name, self._ledger_path)
+        except Exception:
+            try:
+                os.unlink(temp_name)
+            except OSError:
+                pass
+            raise
 
     def reserve(self) -> bool:
         """예산 내 예약 시도(성공 시 1단위 소비). 실패 시 실제 호출 금지."""
@@ -108,6 +160,7 @@ class HttpBudget:
             self._used += 1
             self._active += 1
             self._window_used += 1
+            self._persist()
             return True
 
     def release(self) -> None:
