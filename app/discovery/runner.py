@@ -1,0 +1,372 @@
+"""반복 실행 가능한 매장 수집 배치 러너 (LONG-RUN-01 PART D.1/D.2).
+
+실행 구조::
+
+    StoreDiscoveryInput
+      → ① 공급자·권한 확인 (registered provider + 후보 권리·정책 게이트)
+      → ② SemasPlaceProvider (호출 예산 관리기를 통한 실제 호출)
+      → ③ StoreDiscovery (검색·검증·페이지네이션)
+      → ④ StoreStorage (권리 게이트 저장; 저장 플래그 필요)
+      → ⑤ 실행 결과 보고
+
+- CLI/기본 안전 모드: 기본은 **dry-run**이며 외부 API 호출·실데이터 저장이 없다.
+  실제 호출·저장은 명시 플래그일 때만. **자동 스케줄·웹 요청 트리거 금지**
+  (로컬/배치 진입점이며 사용자 요청 처리 경로가 아니다).
+- 각 경계에서 구조화 결과 분리·보고; 예외 시 비밀정보·실원본 비기록.
+- 부분 성공 vs 완전 실패 구분은 StoreDiscovery 상태·이슈 + 단계별 결과로 보고.
+- 호출 예산: 어댑터와 동일한 예산 인스턴스를 전달하는 구성이 가능하며
+  (어댑터가 시도별 예약·회계), 예산 없는 실호출은 어댑터 규칙상 거부된다.
+- 저장은 ④의 권리 게이트(후보·공급자·정책) 통과 시에만.
+"""
+
+from __future__ import annotations
+
+import argparse
+import sys
+from collections.abc import Sequence
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from typing import Any, Protocol
+
+from app.contracts.enums import ExecutionStatus, ObservationSource
+from app.discovery.contracts import (
+    StoreDiscoveryInput,
+    StoreDiscoveryResult,
+)
+from app.discovery.providers import PlaceSearchProvider
+
+__all__ = ["Pipeline", "PipelineReport", "StageOutcome", "build_arg_parser", "main"]
+
+NO_CALLS = "no.external.calls"
+NO_STORE = "no.storage.write"
+
+
+@dataclass(frozen=True, slots=True)
+class StageOutcome:
+    """단계 1개의 결과(구조화·비밀정보 없음)."""
+
+    stage: str
+    status: str
+    counts: dict[str, int] = field(default_factory=dict)
+    error_code: str | None = None
+
+    @property
+    def ok(self) -> bool:
+        return self.status == "ok"
+
+
+@dataclass(frozen=True, slots=True)
+class PipelineReport:
+    """배치 실행 결과 보고(비밀정보·원본 미포함)."""
+
+    batch_id: str
+    stages: tuple[StageOutcome, ...]
+    dry_run: bool
+    real_calls: bool
+    store_enabled: bool
+
+    @property
+    def failed(self) -> bool:
+        return any(outcome.status == "error" for outcome in self.stages)
+
+    @property
+    def partial(self) -> bool:
+        return any(outcome.status == "partial" for outcome in self.stages)
+
+
+class StoreSink(Protocol):
+    """저장 경계 프로토콜(StoreStorage.store 시그니처 그대로)."""
+
+    def store(
+        self,
+        result: StoreDiscoveryResult,
+        *,
+        batch_id: str,
+        collected_at: datetime,
+        source: ObservationSource = ObservationSource.OFFICIAL_API,
+        commit: bool = True,
+    ) -> Any: ...
+
+
+class Pipeline:
+    """단계 파이프라인 — 경계 실패는 단계 결과로 분리·보고된다."""
+
+    def __init__(
+        self,
+        *,
+        providers: dict[str, PlaceSearchProvider],
+        store_sink: StoreSink | None = None,
+        page_budget: int | None = None,
+    ) -> None:
+        self._providers = dict(providers)
+        self._store_sink = store_sink
+        self._page_budget = page_budget
+
+    def run(
+        self,
+        discovery: StoreDiscoveryInput,
+        *,
+        batch_id: str,
+        collected_at: datetime,
+        dry_run: bool | None = None,
+        real_calls: bool = False,
+        store: bool = False,
+        budget: object | None = None,
+        source: ObservationSource = ObservationSource.OFFICIAL_API,
+    ) -> PipelineReport:
+        if not batch_id.strip():
+            raise ValueError("batch_id must not be blank")
+        if collected_at.tzinfo is None or collected_at.utcoffset() is None:
+            raise ValueError("collected_at must be timezone-aware")
+        if dry_run is None:
+            dry_run = not (real_calls or store)
+        if dry_run and (real_calls or store):
+            raise ValueError("dry-run cannot combine with real_calls/store")
+        stages: list[StageOutcome] = [self._input_stage(discovery)]
+        if dry_run:
+            stages.append(StageOutcome("1.providers", "skipped", {"reason": NO_CALLS}))
+            stages.append(StageOutcome("2.search", "skipped", {"reason": NO_CALLS}))
+            stages.append(StageOutcome("3.store", "skipped", {"reason": NO_STORE}))
+            stages.append(StageOutcome("4.report", "ok", {"mode": "dry-run"}))
+            return PipelineReport(
+                batch_id=batch_id,
+                stages=tuple(stages),
+                dry_run=True,
+                real_calls=False,
+                store_enabled=False,
+            )
+        if real_calls and not budget:
+            # 예산 없는 실호출 금지 — 호출 0으로 거부(어댑터 규칙과 동일 원칙).
+            stages.append(
+                StageOutcome(
+                    "1.providers",
+                    "error",
+                    {"reason": NO_CALLS},
+                    "budget.not_configured",
+                )
+            )
+            stages.append(StageOutcome("2.search", "skipped", {"reason": NO_CALLS}))
+            stages.append(StageOutcome("3.store", "skipped", {"reason": NO_CALLS}))
+            stages.append(
+                StageOutcome("4.report", "ok", {"mode": "real-calls-blocked"})
+            )
+            return PipelineReport(
+                batch_id=batch_id,
+                stages=tuple(stages),
+                dry_run=False,
+                real_calls=True,
+                store_enabled=store,
+            )
+        # 실모드 — ① 등록 공급자 확인(실패 시 이후 단계 분리·보고).
+        registry = self._registry_stage(discovery.allowed_provider_ids)
+        stages.append(registry)
+        if registry.status != "ok":
+            stages.append(StageOutcome("2.search", "skipped", {"reason": "registry"}))
+            stages.append(StageOutcome("3.store", "skipped", {"reason": "registry"}))
+            stages.append(StageOutcome("4.report", "ok", {"mode": "aborted"}))
+            return PipelineReport(
+                batch_id=batch_id,
+                stages=tuple(stages),
+                dry_run=False,
+                real_calls=True,
+                store_enabled=store,
+            )
+        search_outcome, result = self._search_stage(discovery)
+        stages.append(search_outcome)
+        if store:
+            stages.append(
+                self._store_stage(
+                    result, batch_id=batch_id, collected_at=collected_at, source=source
+                )
+            )
+        else:
+            stages.append(StageOutcome("3.store", "skipped", {"reason": NO_STORE}))
+        stages.append(StageOutcome("4.report", "ok", {"status": result.status.value}))
+        return PipelineReport(
+            batch_id=batch_id,
+            stages=tuple(stages),
+            dry_run=False,
+            real_calls=True,
+            store_enabled=store,
+        )
+
+    # -- 단계 ------------------------------------------------------------------
+
+    @staticmethod
+    def _input_stage(discovery: StoreDiscoveryInput) -> StageOutcome:
+        # 입력 검증은 Pydantic 통과분이므로 여기서는 메타데이터만 집계.
+        return StageOutcome(
+            "0.input",
+            "ok",
+            {
+                "radius_m": discovery.radius_m,
+                "categories": len(discovery.categories),
+                "providers": len(discovery.allowed_provider_ids),
+            },
+        )
+
+    def _registry_stage(self, provider_ids: Sequence[str]) -> StageOutcome:
+        """① 등록 공급자 확인(상태·권한 세부는 검색/저장 게이트와 연계)."""
+        missing = sorted(pid for pid in provider_ids if pid not in self._providers)
+        if missing:
+            return StageOutcome(
+                "1.providers",
+                "error",
+                {"missing": len(missing)},
+                "registry.provider_missing",
+            )
+        return StageOutcome("1.providers", "ok", {"providers": len(provider_ids)})
+
+    def _search_stage(
+        self, discovery: StoreDiscoveryInput
+    ) -> tuple[StageOutcome, StoreDiscoveryResult]:
+        from app.discovery.coordinator import StoreDiscovery
+
+        engine = StoreDiscovery(self._providers, page_budget=self._page_budget)
+        try:
+            result = engine.execute(discovery)
+        except Exception:  # noqa: BLE001 - 단계 분리·코드만 기록
+            return (
+                StageOutcome("2.search", "error", {}, "search.error"),
+                StoreDiscoveryResult(
+                    region_id=discovery.region_id,
+                    radius_m=discovery.radius_m,
+                    status=ExecutionStatus.FAILED,
+                ),
+            )
+        return (
+            StageOutcome(
+                "2.search",
+                "ok" if result.status is ExecutionStatus.SUCCESS else "partial",
+                {"candidates": len(result.candidates), "issues": len(result.issues)},
+            ),
+            result,
+        )
+
+    def _store_stage(
+        self,
+        result: StoreDiscoveryResult,
+        *,
+        batch_id: str,
+        collected_at: datetime,
+        source: ObservationSource,
+    ) -> StageOutcome:
+        if self._store_sink is None:
+            return StageOutcome("3.store", "skipped", {"reason": NO_STORE})
+        try:
+            report = self._store_sink.store(
+                result,
+                batch_id=batch_id,
+                collected_at=collected_at,
+                source=source,
+            )
+        except Exception:  # noqa: BLE001 - 코드만 기록
+            return StageOutcome("3.store", "error", {}, "store.failed")
+        return StageOutcome(
+            "3.store",
+            "ok",
+            {
+                "created": int(getattr(report, "created", 0)),
+                "updated": int(getattr(report, "updated", 0)),
+                "unchanged": int(getattr(report, "unchanged", 0)),
+                "skipped": int(getattr(report, "skipped", 0)),
+            },
+        )
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="python -m app.discovery",
+        description="매장 수집 배치 러너 (LONG-RUN-01 D). 기본은 dry-run(호출·저장 없음).",
+    )
+    parser.add_argument("--region", default=None, help="지역 식별자(메타데이터)")
+    parser.add_argument("--lat", type=float, default=None)
+    parser.add_argument("--lon", type=float, default=None)
+    parser.add_argument("--radius", type=int, default=800)
+    parser.add_argument("--category", action="append", default=None)
+    parser.add_argument("--provider", action="append", default=None)
+    parser.add_argument(
+        "--budget", type=int, default=None, help="실호출 시 필수(호출 예산)"
+    )
+    parser.add_argument("--batch-id", default=None)
+    parser.add_argument(
+        "--real-call", action="store_true", help="실HTTP 호출(예산 필수)"
+    )
+    parser.add_argument(
+        "--store", action="store_true", help="검증 통과 후보 저장(--real-call 필요)"
+    )
+    parser.add_argument("--collected-at", default=None, help="ISO-8601(기본 현재 UTC)")
+    return parser
+
+
+def _load_collected(value: str | None) -> datetime:
+    if value is None:
+        return datetime.now(UTC)
+    parsed = datetime.fromisoformat(value)
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        raise ValueError("collected-at must be timezone-aware")
+    return parsed
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = build_arg_parser().parse_args(argv)
+    real, store = bool(args.real_call), bool(args.store)
+    dry = not (real or store)
+    if args.lat is None or args.lon is None:
+        print("input: --lat/--lon 필요", file=sys.stderr)
+        return 2
+    try:
+        from app.discovery.contracts import Coordinate, StoreDiscoveryInput
+
+        discovery = StoreDiscoveryInput(
+            region_id=args.region or "unspecified",
+            center=Coordinate(latitude=args.lat, longitude=args.lon),
+            radius_m=args.radius,
+            categories=tuple(args.category or ()),
+            allowed_provider_ids=tuple(args.provider or ["synthetic"]),
+        )
+        collected = _load_collected(args.collected_at)
+    except Exception as exc:  # noqa: BLE001 - 타입만 노출
+        print(f"input: invalid ({type(exc).__name__})", file=sys.stderr)
+        return 2
+    budget = None
+    if real:
+        if not args.budget:
+            print("real-call: --budget 필수", file=sys.stderr)
+            return 2
+        from app.discovery.http_budget import HttpBudget
+
+        budget = HttpBudget(
+            total_calls=args.budget,
+            max_calls_per_second=1,
+            max_concurrent=1,
+        )
+    if store and not real:
+        print("store: --real-call 필요(안전 모드 불변)", file=sys.stderr)
+        return 2
+    from app.discovery.providers import SyntheticPlaceProvider
+
+    synth = SyntheticPlaceProvider()
+    # 등록 공급자 맵 — 실제 데이터 공급자 등록(data_providers) 전에는 로컬 합성/개발
+    # 제공자만 배선 가능하다. 미지원 id는 레지스트리 단계에서 오류로 보고된다(호출 0).
+    providers = {pid: synth for pid in (args.provider or ["synthetic"])}
+    report = Pipeline(providers=providers, page_budget=None).run(
+        discovery,
+        batch_id=args.batch_id or f"run-{collected.isoformat()}",
+        collected_at=collected,
+        dry_run=dry,
+        real_calls=real,
+        store=store,
+        budget=budget,
+    )
+    print(
+        f"batch={report.batch_id} dry_run={report.dry_run} real_calls={report.real_calls} store={report.store_enabled}"
+    )
+    for outcome in report.stages:
+        line = f"  {outcome.stage}: {outcome.status}"
+        if outcome.error_code:
+            line += f" ({outcome.error_code})"
+        if outcome.counts:
+            line += " " + " ".join(f"{k}={v}" for k, v in outcome.counts.items())
+        print(line)
+    return 0 if not report.failed else 1

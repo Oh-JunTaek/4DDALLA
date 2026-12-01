@@ -18,15 +18,21 @@ from app.db.dependencies import (
     database_unavailable_handler,
 )
 from app.db.errors import DatabaseConfigurationError, DatabaseUnavailableError
+from app.stores_api import router as stores_router
 
 app = FastAPI(
     title="4 DDALLA API",
     version="0.1.0",
-    description="Bootstrap baseline. Only /health is implemented at this stage.",
+    description=(
+        "Bootstrap baseline: /health plus read-only development store-inspection "
+        "endpoints (/api/v1/stores*) used only for development/operations "
+        "verification — not a user-facing catalogue."
+    ),
 )
 
 app.add_exception_handler(DatabaseUnavailableError, database_unavailable_handler)
 app.add_exception_handler(DatabaseConfigurationError, database_configuration_handler)
+app.include_router(stores_router)
 
 
 @app.get("/health")

@@ -31,7 +31,7 @@ from sqlalchemy.orm import Session
 from app.contracts.enums import PolicyPurpose
 from app.db import models
 
-__all__ = ["StoreView", "find_stores_within"]
+__all__ = ["StoreView", "find_stores_within", "get_store_view"]
 
 _DISPLAY = PolicyPurpose.SERVICE_DISPLAY.value
 
@@ -76,29 +76,9 @@ def _finite(value: float, field: str, low: float, high: float) -> float:
     return number
 
 
-def find_stores_within(
-    session: Session,
-    *,
-    center_latitude: float,
-    center_longitude: float,
-    radius_m: float,
-    at: datetime | None = None,
-    limit: int | None = None,
-) -> list[StoreView]:
-    """권한 확인된 최신 관측 기준 반경 내 매장(거리 오름차순, 매장 중복 제거)."""
-    lat = _finite(center_latitude, "center_latitude", -90.0, 90.0)
-    lon = _finite(center_longitude, "center_longitude", -180.0, 180.0)
-    radius = _finite(radius_m, "radius_m", 0.0, float("inf"))
-    if radius <= 0:
-        raise ValueError("radius_m must be > 0")
-    when = _aware_utc(at, "at") if at is not None else datetime.now(UTC)
-    if limit is not None and (
-        isinstance(limit, bool) or not isinstance(limit, int) or limit < 1
-    ):
-        raise ValueError("limit must be a positive int or None")
-
-    # 허용 관측 서브쿼리: 조회 시점 기준 유효기간 내 + SERVICE_DISPLAY 허용.
-    allowed = (
+def _allowed_latest_subquery(when: datetime):
+    """조회 시점 기준 허용·유효 관측의 ref별 최신 (collected_at, ref_id)."""
+    return (
         select(
             models.PlaceObservation.ref_id.label("rid"),
             func.max(models.PlaceObservation.collected_at).label("latest"),
@@ -126,19 +106,92 @@ def find_stores_within(
         .group_by(models.PlaceObservation.ref_id)
         .subquery()
     )
-    # geography 거리(미터): 경도/위도 순서 고정.
-    geo_point = Geography(geometry_type="Point", srid=4326)
-    point = func.ST_SetSRID(
-        func.ST_Point(
-            models.PlaceObservation.longitude,
-            models.PlaceObservation.latitude,
-        ),
-        4326,
-    ).cast(geo_point)
-    center_point = func.ST_SetSRID(func.ST_Point(lon, lat), 4326).cast(geo_point)
-    distance_m = func.ST_Distance(point, center_point)
-    within = func.ST_DWithin(point, center_point, radius)
 
+
+def _center_geo(lon: float, lat: float) -> Any:
+    geo_point = Geography(geometry_type="Point", srid=4326)
+    return func.ST_SetSRID(func.ST_Point(lon, lat), 4326).cast(geo_point)
+
+
+def _rows_for_allowed_views(
+    session: Session,
+    *,
+    when: datetime,
+    store_id: Any,
+) -> list[tuple[Any, Any, Any, Any]]:
+    """지정 매장의 허용된 ref별 최신 관측 행들(표시 가능성 게이트 통과분만)."""
+    allowed = _allowed_latest_subquery(when)
+    stmt = (
+        select(
+            models.Store,
+            models.ProviderPlaceRef,
+            models.PlaceObservation,
+            models.DataSourcePolicy,
+        )
+        .join(
+            models.ProviderPlaceRef,
+            models.Store.id == models.ProviderPlaceRef.store_id,
+        )
+        .join(
+            models.PlaceObservation,
+            models.PlaceObservation.ref_id == models.ProviderPlaceRef.id,
+        )
+        .join(
+            models.DataSourcePolicy,
+            models.PlaceObservation.policy_id == models.DataSourcePolicy.id,
+        )
+        .join(
+            allowed,
+            (allowed.c.rid == models.PlaceObservation.ref_id)
+            & (allowed.c.latest == models.PlaceObservation.collected_at),
+        )
+        .where(models.Store.id == store_id)
+    )
+    return list(session.execute(stmt).all())
+
+
+def find_stores_within(
+    session: Session,
+    *,
+    center_latitude: float,
+    center_longitude: float,
+    radius_m: float,
+    at: datetime | None = None,
+    limit: int | None = None,
+) -> list[StoreView]:
+    """권한 확인된 최신 관측 기준 반경 내 매장(거리 오름차순, 매장 중복 제거)."""
+    lat = _finite(center_latitude, "center_latitude", -90.0, 90.0)
+    lon = _finite(center_longitude, "center_longitude", -180.0, 180.0)
+    radius = _finite(radius_m, "radius_m", 0.0, float("inf"))
+    if radius <= 0:
+        raise ValueError("radius_m must be > 0")
+    when = _aware_utc(at, "at") if at is not None else datetime.now(UTC)
+    if limit is not None and (
+        isinstance(limit, bool) or not isinstance(limit, int) or limit < 1
+    ):
+        raise ValueError("limit must be a positive int or None")
+
+    geo_point = Geography(geometry_type="Point", srid=4326)
+    distance_m = func.ST_Distance(
+        func.ST_SetSRID(
+            func.ST_Point(
+                models.PlaceObservation.longitude, models.PlaceObservation.latitude
+            ),
+            4326,
+        ).cast(geo_point),
+        _center_geo(lon, lat),
+    )
+    within = func.ST_DWithin(
+        func.ST_SetSRID(
+            func.ST_Point(
+                models.PlaceObservation.longitude, models.PlaceObservation.latitude
+            ),
+            4326,
+        ).cast(geo_point),
+        _center_geo(lon, lat),
+        radius,
+    )
+    allowed = _allowed_latest_subquery(when)
     stmt = (
         select(
             models.Store,
@@ -170,14 +223,10 @@ def find_stores_within(
     if limit is not None:
         stmt = stmt.limit(limit)
 
-    grouped: dict[Any, dict[str, Any]] = {}
+    grouped: dict[Any, list[tuple[float, Any, Any, Any]]] = {}
     for store, ref, obs, policy, raw_distance in session.execute(stmt).all():
         distance_value = None if raw_distance is None else float(raw_distance)
-        entry = grouped.get(store.id)
-        if entry is None:
-            entry = {"store": store, "views": []}
-            grouped[store.id] = entry
-        entry["views"].append(
+        grouped.setdefault(store.id, []).append(
             (
                 distance_value if distance_value is not None else float("inf"),
                 ref,
@@ -188,7 +237,7 @@ def find_stores_within(
     return sorted(
         (
             StoreView(
-                store_id=entry["store"].id,
+                store_id=store_uuid,
                 display_name=best[2].display_name,
                 address=best[2].address,
                 category=best[2].category,
@@ -204,15 +253,51 @@ def find_stores_within(
                 collected_at=best[2].collected_at,
                 provider_refs=tuple(
                     sorted(
-                        {
-                            (ref.provider_id, ref.external_id)
-                            for _, ref, _, _ in entry["views"]
-                        }
+                        {(ref.provider_id, ref.external_id) for _, ref, _, _ in entries}
                     )
                 ),
             )
-            for entry in grouped.values()
-            for best in [min(entry["views"], key=lambda item: item[0])]
+            for store_uuid, entries in grouped.items()
+            for best in [min(entries, key=lambda item: item[0])]
         ),
         key=lambda item: (item.distance_m is None, item.distance_m or 0.0),
+    )
+
+
+def get_store_view(
+    session: Session,
+    store_id: Any,
+    *,
+    at: datetime | None = None,
+) -> StoreView | None:
+    """단일 매장의 조회 투영(허용된 최신 관측 기준). 권한/기간 미충족 시 None."""
+    when = _aware_utc(at, "at") if at is not None else datetime.now(UTC)
+    rows = _rows_for_allowed_views(session, when=when, store_id=store_id)
+    if not rows:
+        return None
+
+    def _best(rows):
+        return min(
+            rows,
+            key=lambda item: item[2].collected_at,  # type: ignore[attr-defined]
+        )
+
+    best = _best(rows)
+    store, ref, obs, policy = best
+    return StoreView(
+        store_id=store.id,
+        display_name=obs.display_name,
+        address=obs.address,
+        category=obs.category,
+        latitude=obs.latitude,
+        longitude=obs.longitude,
+        distance_m=None,
+        provider_stated_period=obs.provider_stated_period,
+        dataset_identifier=obs.dataset_identifier,
+        branch_name=obs.branch_name,
+        policy_id=policy.id,
+        source=obs.source,
+        batch_id=obs.batch_id,
+        collected_at=obs.collected_at,
+        provider_refs=tuple(sorted({(ref.provider_id, ref.external_id)})),
     )
