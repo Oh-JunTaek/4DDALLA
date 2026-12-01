@@ -55,6 +55,19 @@ class StageOutcome:
         return self.status == "ok"
 
 
+def _status_for_result(result: StoreDiscoveryResult) -> str:
+    """Map engine status onto a stage outcome without upgrading failures."""
+    if result.status is ExecutionStatus.SUCCESS:
+        return "ok"
+    if result.status is ExecutionStatus.RESTRICTED:
+        return "blocked"
+    if result.status is ExecutionStatus.PARTIAL:
+        return "partial"
+    if result.status is ExecutionStatus.FAILED:
+        return "error"
+    return "partial"
+
+
 @dataclass(frozen=True, slots=True)
 class PipelineReport:
     """배치 실행 결과 보고(비밀정보·원본 미포함)."""
@@ -72,6 +85,10 @@ class PipelineReport:
     @property
     def partial(self) -> bool:
         return any(outcome.status == "partial" for outcome in self.stages)
+
+    @property
+    def blocked(self) -> bool:
+        return any(outcome.status == "blocked" for outcome in self.stages)
 
 
 class StoreSink(Protocol):
@@ -237,8 +254,12 @@ class Pipeline:
         return (
             StageOutcome(
                 "2.search",
-                "ok" if result.status is ExecutionStatus.SUCCESS else "partial",
-                {"candidates": len(result.candidates), "issues": len(result.issues)},
+                _status_for_result(result),
+                {
+                    "candidates": len(result.candidates),
+                    "issues": len(result.issues),
+                    "status": result.status.value,
+                },
             ),
             result,
         )
@@ -251,8 +272,6 @@ class Pipeline:
         collected_at: datetime,
         source: ObservationSource,
     ) -> StageOutcome:
-        if self._store_sink is None:
-            return StageOutcome("3.store", "skipped", {"reason": NO_STORE})
         try:
             report = self._store_sink.store(
                 result,
@@ -262,16 +281,47 @@ class Pipeline:
             )
         except Exception:  # noqa: BLE001 - 코드만 기록
             return StageOutcome("3.store", "error", {}, "store.failed")
-        return StageOutcome(
-            "3.store",
-            "ok",
-            {
-                "created": int(getattr(report, "created", 0)),
-                "updated": int(getattr(report, "updated", 0)),
-                "unchanged": int(getattr(report, "unchanged", 0)),
-                "skipped": int(getattr(report, "skipped", 0)),
-            },
-        )
+        persisted = int(getattr(report, "persisted", 0))
+        skipped = int(getattr(report, "skipped", 0))
+        counts = {
+            "created": int(getattr(report, "created", 0)),
+            "updated": int(getattr(report, "updated", 0)),
+            "unchanged": int(getattr(report, "unchanged", 0)),
+            "skipped": skipped,
+        }
+        if persisted == 0 and skipped:
+            return StageOutcome("3.store", "blocked", counts, "store.blocked")
+        if skipped and skipped >= len(result.candidates):
+            return StageOutcome("3.store", "partial", counts, "store.partially_blocked")
+        return StageOutcome("3.store", "ok", counts)
+
+
+def _build_provider_registry(
+    provider_ids: Sequence[str],
+    *,
+    budget: object | None = None,
+) -> dict[str, PlaceSearchProvider]:
+    """요청된 공급자만 명시적으로 등록한다(조용한 대체 없음).
+
+    알 수 없는 공급자 id는 여기서 대체하지 않고 ``1.providers`` 단계가
+    ``registry.provider_missing``으로 보고한다. ``semas``는 실제 호출 경로이며
+    호출 예산이 없으면 어댑터 내부 규칙에서 거부된다(예산 없는 실호출 금지).
+    """
+    registry: dict[str, PlaceSearchProvider] = {}
+    for provider_id in provider_ids:
+        if provider_id == "synthetic":
+            from app.discovery.providers import SyntheticPlaceProvider
+
+            registry[provider_id] = SyntheticPlaceProvider()
+        elif provider_id == "semas":
+            from app.contracts.enums import DataUseRights
+            from app.discovery.semas_provider import SemasPlaceProvider
+
+            registry[provider_id] = SemasPlaceProvider(
+                budget=budget,  # type: ignore[arg-type]
+                data_use=DataUseRights.STORE_ALLOWED,
+            )
+    return registry
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -287,6 +337,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--provider", action="append", default=None)
     parser.add_argument(
         "--budget", type=int, default=None, help="실호출 시 필수(호출 예산)"
+    )
+    parser.add_argument(
+        "--budget-ledger",
+        default=None,
+        help="실호출 예산 회계를 저장할 로컬 파일(선택; 생략 시 메모리에만 기록)",
     )
     parser.add_argument("--batch-id", default=None)
     parser.add_argument(
@@ -340,17 +395,35 @@ def main(argv: Sequence[str] | None = None) -> int:
             total_calls=args.budget,
             max_calls_per_second=1,
             max_concurrent=1,
+            ledger_path=args.budget_ledger,
         )
     if store and not real:
         print("store: --real-call 필요(안전 모드 불변)", file=sys.stderr)
         return 2
-    from app.discovery.providers import SyntheticPlaceProvider
+    if store:
+        from sqlalchemy.orm import Session
 
-    synth = SyntheticPlaceProvider()
-    # 등록 공급자 맵 — 실제 데이터 공급자 등록(data_providers) 전에는 로컬 합성/개발
-    # 제공자만 배선 가능하다. 미지원 id는 레지스트리 단계에서 오류로 보고된다(호출 0).
-    providers = {pid: synth for pid in (args.provider or ["synthetic"])}
-    report = Pipeline(providers=providers, page_budget=None).run(
+        from app.db.config import get_database_url
+        from app.db.engine import create_db_engine
+        from app.storage import StoreStorage
+
+        try:
+            store_engine = create_db_engine(get_database_url())
+        except Exception as exc:  # noqa: BLE001 - 구조화 실패
+            print(
+                f"store: database unavailable ({type(exc).__name__})", file=sys.stderr
+            )
+            return 3
+        store_session = Session(store_engine)
+        store_sink = StoreStorage(store_session)
+        store_engine = None
+    else:
+        store_sink = None
+    providers = _build_provider_registry(
+        args.provider or ["synthetic"],
+        budget=budget,
+    )
+    report = Pipeline(providers=providers, store_sink=store_sink, page_budget=10).run(
         discovery,
         batch_id=args.batch_id or f"run-{collected.isoformat()}",
         collected_at=collected,
@@ -369,4 +442,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         if outcome.counts:
             line += " " + " ".join(f"{k}={v}" for k, v in outcome.counts.items())
         print(line)
-    return 0 if not report.failed else 1
+    if store:
+        store_session.close()
+    if report.failed or report.blocked:
+        return 1
+    return 0

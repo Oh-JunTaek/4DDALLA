@@ -17,9 +17,9 @@ from types import SimpleNamespace
 
 import pytest
 
-from app.discovery.contracts import Coordinate, StoreDiscoveryInput
+from app.discovery.contracts import Coordinate, DataUseRights, StoreDiscoveryInput
 from app.discovery.providers import SyntheticPlaceProvider
-from app.discovery.runner import Pipeline, build_arg_parser
+from app.discovery.runner import Pipeline, _build_provider_registry, build_arg_parser
 from app.discovery.runner import main as runner_main
 
 _NOW = datetime(2026, 12, 1, 12, 0, tzinfo=UTC)
@@ -78,6 +78,13 @@ def test_real_registered_provider_search_reports_candidates() -> None:
     assert not report.failed
     stages = {outcome.stage: outcome for outcome in report.stages}
     assert stages["2.search"].counts["candidates"] >= 1
+
+
+def test_provider_registry_registers_explicit_ids() -> None:
+    registry = _build_provider_registry(["synthetic", "semas"], budget=None)
+    assert set(registry) == {"synthetic", "semas"}
+    assert registry["semas"].provider_id == "semas"
+    assert registry["semas"].data_use == DataUseRights.STORE_ALLOWED
 
 
 def test_missing_provider_registered_registry_error() -> None:
