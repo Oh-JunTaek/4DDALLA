@@ -1,7 +1,7 @@
 # 4 DDALLA — LONG-RUN-01 진행 관리 (2026-12-01)
 
 - Related directive: LONG-RUN-01 (StoreDiscovery 완성 → 공단 실API 연동 → 서현역 POC → 수집 실행기/조회 API → SourceDiscovery 최초 구현)
-- 기준 GitHub develop HEAD: `a614ce2`(작성 시점 기준선; 이후 PART A 커밋 추가 — 하단 커밋 기록 참조)
+- 기준 로컬 develop HEAD: `8bf7b62`(트래커 기준선 `a614ce2` 이후 PART A·PART B·PART D 커밋 추가 — 하단 커밋 기록 참조; `origin/develop` 푸시·원격 일치 확인)
 - 원칙: PART별 실제 코드·테스트·검증 후 개별 로컬 커밋 + `origin develop` 일반 푸시. 미실행/차단 항목은 완료로 표시하지 않는다. 키·실데이터 원본은 문서·Git·로그에 비기록.
 
 ## PART 상태
@@ -11,7 +11,7 @@
 | A | P2-STORE-06B 미완료 구현·검증 (계약 확장·이중 저장 게이트·정책선택 수정·트랜잭션 격리·공간 조회·004) | COMPLETE (커밋 `e203e54`·develop 푸시·원격 일치) |
 | B | P2-STORE-07 공단 실API 연동 (권한 확인·예산 관리기·smoke·어댑터 수정·공식 업종 목록) | PARTIAL (B.1 확인·B.2 근거조사·B.3/B.7 예산 관리기·배선·테스트·문서 완료; smoke 1회 client-error 중단 — 실호출/어댑터 실측/업종맵/권한 확정 잔여) |
 | C | P2-STORE-08 서현역 실데이터 POC | not-started |
-| D | P2-STORE-09 수집 실행기·조회 API·변경 수집 검토 | not-started |
+| D | P2-STORE-09 수집 실행기·조회 API·변경 수집 검토 | COMPLETE — 러너·읽기 전용 조회 API·표시 투영 구현·검증 (커밋 `8bf7b62`, develop 푸시·원격 일치) |
 | E | P3-SOURCE-01 SourceDiscovery 최초 구현 | not-started |
 
 ## PART A — 세부 완료 조건 / 진행
@@ -34,6 +34,21 @@
 - [x] B.5 실응답 기반 어댑터 수정 — 미실행(유효한 실응답 미획득; 합성 픽스처 유지·실측 시 갱신)
 - [x] B.6 공식 업종 목록 조회·서비스 분류 연결 — 미실행(B.4 중단 영향)
 - [x] B 커밋·푸시 — `876c85c` (`origin/develop` 푸시·원격 일치).
+
+## PART D — 세부 완료 조건 / 진행
+
+- [x] D 사전 확인: AGENTS·HANDOFF·LONG-RUN-01·엔진/데이터 계약·공식 가이드·실제 Git/DB(개발 rev 004)·Docker 컨테이너 상태 대조.
+- [x] D.1/D.2 수집 실행기: `app/discovery/runner.py` `Pipeline` — 입력→공급자 레지스트리→검색→저장→보고 단계 분리, 경계 실패 구조화 보고(비밀정보·원본 비기록); CLI `python -m app.discovery` 기본 dry-run, `--real-call` 예산 필수(미설정 시 호출 0 거부), `--store`는 실호출 필요. 자동 스케줄·웹 요청 트리거 없음(로컬/배치 진입점).
+- [x] D.3 조회 API: `app/stores_api.py` 읽기 전용 `/api/v1/stores`·`/api/v1/stores/{store_id}`; 제품 반경 800/1000 외 422, limit 1..200; 조회 시점 SERVICE_DISPLAY 게이트; 내부 정책 세부·원본·계보 비노출; 사용자 할인 지도에 비공개(개발/운영 검증용, '할인 중' 등 행사 표현 없음).
+- [x] 표시 투영: `get_store_view`(지정 매장)·`find_stores_within`(반경·거리순, 중복 제거) — 권한 확인 최신 관측 기준, 저장 게이트와 별개.
+- [x] 커밋 `8bf7b62`(+푸시·원격 일치), ruff clean, DB-free 309 passed·19 skipped, 라이브 326 passed·2 skipped·실패 0.
+
+## 커밋 기록 (develop, 2026-12-01)
+
+- PART A: `e203e54`(구현·검증) + `6436f81`(트래커 정리) — 푸시·원격 일치.
+- PART B: `876c85c`(예산 관리기·배선·테스트) + `d3129e4`(smoke 결과·권한 근거·기록) — 푸시·원격 일치.
+- PART D: `8bf7b62` — 푸시·원격 일치.
+- PART C·E: 미착수(PART C = 좌표 공식 근거·키·예산 99 잔여 등 선행 조건).
 
 ## B-2 — 실제 데이터 이용 권한: 공식 근거 기록 (2026-12-01 조사)
 
@@ -61,4 +76,4 @@
 - 후보 게이트와 서버 정책은 별개 판정이며 둘 다 통과해야 저장.
 - `stdrYm`은 원시 월 문자열 보존(임의 일자 변환 금지). 공급업체 코드가 서비스 분류로 자동 확정되지 않음(서비스 업종·공식 코드목록 미확정 — 후속).
 - 구현 중 발견(기록·결정 필요): 현행 003 물리 `data_usage_policy_purposes`는 정책 버전당 목적 행 1개(PK=`policy_id`) — STORAGE·SERVICE_DISPLAY 동시 허용 불가; 버전 분리 운용 또는 별도 스키마 결정(003/004 미수정).
-- 실제 API 호출/실데이터 저장은 PART B/C 권한·좌표·예산 승인 경계에 따름. 현재 0회. 저장 게이트 실호출·읽기 투영 라이브 검증은 합성/개발 스코프.
+- 실제 공단 API 호출은 PART B/C 권한·좌표·예산 승인 경계에 따름 — PART B.4 smoke 1회(2026-12-01, HTTP 4xx 계열 client error로 즉시 중단, 데이터 미획득, 예산 1/100 사용·잔여 99), 실데이터 저장 0회. 저장 게이트 실호출·읽기 투영 라이브 검증은 합성/개발 스코프.
