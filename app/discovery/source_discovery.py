@@ -25,6 +25,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from ipaddress import ip_address
 from urllib.parse import urlsplit
 from uuid import UUID, uuid4
 
@@ -72,10 +73,13 @@ SYNTHETIC_SOURCE_HITS: tuple[SourceSearchHit, ...] = (
 def url_safety_issue(url: str) -> str | None:
     """Screen a URL as candidate material (pure; no network or DNS).
 
-    Returns ``SOURCE_URL_UNSAFE`` for non-strings/empties, whitespace or
-    control characters, non-http(s) schemes, missing hosts, and URLs carrying
-    credentials. This is a conservative screen, not a full security, redirect
-    or deployment-egress review.
+    Rejects non-strings/empties, whitespace or control characters, non-http(s)
+    schemes, missing/invalid hosts and ports, credentials, and hosts that are
+    literally loopback/private/link-local/reserved (including ``localhost`` and
+    IPv6 internal ranges). A hostname that merely *resolves* to an internal
+    address is NOT resolvable here — DNS re-validation, redirect and
+    final-connection checks belong to the future SourceMonitor transport
+    boundary (no network in this engine).
     """
     if not isinstance(url, str) or not url:
         return SOURCE_URL_UNSAFE
@@ -84,6 +88,7 @@ def url_safety_issue(url: str) -> str | None:
     try:
         parts = urlsplit(url)
         host = parts.hostname
+        parts.port  # noqa: B018 - raises ValueError for invalid/out-of-range port
     except ValueError:
         return SOURCE_URL_UNSAFE
     if parts.scheme.lower() not in ("http", "https"):
@@ -92,7 +97,27 @@ def url_safety_issue(url: str) -> str | None:
         return SOURCE_URL_UNSAFE
     if parts.username is not None or parts.password is not None or "@" in parts.netloc:
         return SOURCE_URL_UNSAFE
+    if _host_is_disallowed(host):
+        return SOURCE_URL_UNSAFE
     return None
+
+
+def _host_is_disallowed(host: str) -> bool:
+    """Loopback/private/link-local/reserved literal, or ``localhost`` family."""
+    normalized = host.rstrip(".")
+    if normalized == "localhost" or normalized.endswith(".localhost"):
+        return True
+    try:
+        address = ip_address(normalized)
+    except ValueError:
+        return False  # a name, not a literal — no DNS here (see boundary note)
+    return (
+        address.is_loopback
+        or address.is_private
+        or address.is_link_local
+        or address.is_unspecified
+        or address.is_reserved
+    )
 
 
 def _normalized_title(title: str | None) -> str | None:
@@ -198,11 +223,21 @@ class SyntheticSourceSearchProvider:
         )
 
 
+def _planned_terms(terms: tuple[str, ...]) -> tuple[str, ...]:
+    """Deterministic query plan: preserve input order, drop exact repeats.
+
+    No reordering/merging beyond the exact-duplicate rule — a plan must be
+    reproducible from the cleared input alone.
+    """
+    return tuple(dict.fromkeys(terms))
+
+
 class SourceDiscovery:
     """Provider-agnostic discovery engine; built with a provider registry.
 
-    No provider quota is invented: request budgets stay provider-owned and
-    search terms come only from the permission-cleared input.
+    No provider quota is invented: terms come only from the permission-cleared
+    input, the engine enforces its *logical* search budget (declared scopes),
+    and actual HTTP accounting stays provider/adapter-owned (OPEN-005).
     """
 
     def __init__(self, providers: Mapping[str, SourceSearchProvider]) -> None:
@@ -229,12 +264,20 @@ class SourceDiscovery:
         if not self._providers:
             raise ValueError("no source search provider registered")
 
-        terms = discovery_input.authorized_terms
+        terms = _planned_terms(discovery_input.authorized_terms)
         hits: list[tuple[str, SourceSearchHit]] = []
         issues: list[ExecutionIssue] = []
-        completed = failed = 0
+        completed = failed = incomplete = 0
+        skipped_over_budget = 0
+        budget_left = discovery_input.search_budget
 
         for provider_id, provider in self._providers.items():
+            if budget_left is not None:
+                if budget_left <= 0:
+                    skipped_over_budget += 1
+                    incomplete += 1
+                    continue
+                budget_left -= 1
             try:
                 page = provider.search(SourceSearchRequest(terms=terms))
                 _check_page_contract(provider, page)
@@ -242,9 +285,36 @@ class SourceDiscovery:
                 failed += 1
                 issues.append(_provider_issue(exc, run_id=run_id, job_id=job_id))
                 continue
+            except Exception:  # noqa: BLE001 - non-propagation requirement
+                failed += 1
+                issues.append(
+                    _issue(
+                        "source.provider_unexpected_error",
+                        run_id=run_id,
+                        job_id=job_id,
+                        provider_id=provider_id,
+                        reason="provider raised an unexpected error; message not propagated",
+                    )
+                )
+                continue
             completed += 1
             for hit in page.hits:
                 hits.append((provider_id, hit))
+
+        if skipped_over_budget:
+            issues.append(
+                _issue(
+                    "source.search_budget_exhausted",
+                    run_id=run_id,
+                    job_id=job_id,
+                    provider_id="engine",
+                    reason=(
+                        f"declared logical search budget exhausted; "
+                        f"{skipped_over_budget} provider scope(s) not searched"
+                    ),
+                    retryable=True,
+                )
+            )
 
         # Existing official links are candidate material too (링크 존재 ≠ 판정).
         seeds: list[str] = list(discovery_input.official_links)
@@ -285,17 +355,24 @@ class SourceDiscovery:
         candidates: list[SourceCandidate] = []
         for index, (provider_id, title, evidence, url) in enumerate(raw):
             issue_code = flagged.get(index)
+            review_flags: list[str] = []
+            if index in collision:
+                review_flags.append(SOURCE_NAME_COLLISION)
+            if index in duplicate:
+                review_flags.append(SOURCE_DUPLICATE_URL)
             candidates.append(
                 SourceCandidate(
                     store_id=discovery_input.store_id,
                     brand_id=discovery_input.brand_id,
                     url=url,
+                    found_at=datetime.now(UTC),
                     searched_terms=terms if provider_id is not None else (),
                     evidence=(evidence,),
                     source_ref=None,
                     source_identity_status=SourceIdentityStatus.REVIEW_REQUIRED,
                     collection_permission=CollectionPermissionStatus.UNKNOWN,
                     url_safety_issue=issue_code,
+                    review_flags=tuple(review_flags),
                     requires_review=candidate_requires_review(
                         status=SourceIdentityStatus.REVIEW_REQUIRED,
                         permission=CollectionPermissionStatus.UNKNOWN,
@@ -358,8 +435,12 @@ class SourceDiscovery:
                 )
 
         if completed == 0:
-            status = ExecutionStatus.FAILED if failed else ExecutionStatus.SUCCESS
-        elif failed:
+            status = (
+                ExecutionStatus.FAILED
+                if (failed or skipped_over_budget)
+                else ExecutionStatus.SUCCESS
+            )
+        elif failed or skipped_over_budget:
             status = ExecutionStatus.PARTIAL
         else:
             status = ExecutionStatus.SUCCESS

@@ -27,6 +27,7 @@ Fixtures model policy states as test data — not claims about any real provider
 
 from __future__ import annotations
 
+from datetime import datetime
 from enum import StrEnum
 from typing import Annotated, Protocol, runtime_checkable
 from uuid import UUID, uuid4
@@ -76,15 +77,33 @@ class SourceDiscoveryInput(ContractModel):
     brand_id: UUID | None = None
     #: 상호·주소 등 — 사용 권한이 확보된 용어만 담는다 (입력 계약이 강제).
     authorized_terms: tuple[str, ...] = ()
-    #: 기존 공식 링크(주어지면 후보 자료; 링크 존재 ≠ 공식 판정).
+    #: 기존 공식 링크(주어지면 후보 재료; 링크 존재 ≠ 공식 판정).
     official_links: tuple[str, ...] = ()
-    #: 검색 예산(선언·검증 대상). 실제 호출 회계는 공급자 구현/예산 관리기가
-    #: 담당한다 — 엔진이 호출 예산을 추측·대체하지 않는다 (OPEN-005; Part B 규칙).
+    #: 이름/지점명/주소 — 권한 확보된 입력 문맥에서 기록용(엔진이 생성·추론하지 않음).
+    store_name: str | None = None
+    branch_name: str | None = None
+    address: str | None = None
+    #: 허용 출처 유형 등 호출자 정의 어휘(엔진은 필터하지 않고 계보/계획에 보존).
+    source_types: tuple[str, ...] = ()
+    #: 검색 예산(선언·엔진 논리 예산 대상). 실제 호출 회계는 공급자 구현/예산
+    #: 관리기가 담당한다 — 엔진이 HTTP 예산을 추측·대체하지 않는다
+    #: (OPEN-005; PART B 규칙).
     search_budget: Annotated[StrictInt, Field(ge=1)] | None = None
 
-    @field_validator("authorized_terms", "official_links")
+    @field_validator(
+        "store_name",
+        "branch_name",
+        "address",
+        "source_types",
+        "authorized_terms",
+        "official_links",
+    )
     @classmethod
-    def _no_blank_items(cls, value: tuple[str, ...]) -> tuple[str, ...]:
+    def _no_blank_values(cls, value):
+        if isinstance(value, str):
+            if value != value.strip() or not value.strip():
+                raise ValueError("must be a non-blank string without outer whitespace")
+            return value
         if any(not item.strip() for item in value):
             raise ValueError("must not contain blank items")
         return value
@@ -148,15 +167,34 @@ class SourceCandidate(ContractModel):
     store_id: UUID
     brand_id: UUID | None = None
     url: str = Field(min_length=1)
+    found_at: datetime | None = None  # 엔진/호출자가 기록한 발견 시각(관찰값)
     searched_terms: tuple[str, ...] = ()
     evidence: tuple[SourceEvidenceKind, ...] = ()
+    #: 동일성 판단 근거(호출자/공급자 제공 어휘; 엔진이 판정·추론하지 않음)
+    identity_basis: tuple[str, ...] = ()
     source_ref: SourceRef | None = None
     source_identity_status: SourceIdentityStatus = SourceIdentityStatus.REVIEW_REQUIRED
     collection_permission: CollectionPermissionStatus = (
         CollectionPermissionStatus.UNKNOWN
     )
     url_safety_issue: str | None = None
+    #: 후보별 충돌/중복 상태(구조화; 병합 판단·판정 아님)
+    review_flags: tuple[str, ...] = ()
     requires_review: bool = True
+
+    @field_validator("identity_basis", "review_flags")
+    @classmethod
+    def _no_blank_items(cls, value: tuple[str, ...]) -> tuple[str, ...]:
+        if any(not item.strip() for item in value):
+            raise ValueError("must not contain blank items")
+        return value
+
+    @field_validator("found_at")
+    @classmethod
+    def _found_at_aware(cls, value: datetime | None) -> datetime | None:
+        if value is not None and (value.tzinfo is None or value.utcoffset() is None):
+            raise ValueError("found_at must be timezone-aware")
+        return value
 
 
 class SourceDiscoveryResult(ContractModel):

@@ -8,6 +8,7 @@ policy states — not claims about any real provider.
 
 from __future__ import annotations
 
+from datetime import datetime
 from uuid import UUID
 
 import pytest
@@ -20,6 +21,7 @@ from app.contracts.enums import (
 )
 from app.discovery import (
     SYNTHETIC_SOURCE_HITS,
+    SourceCandidate,
     SourceDiscovery,
     SourceDiscoveryInput,
     SourceEvidenceKind,
@@ -114,6 +116,49 @@ def test_input_budget_and_term_validation() -> None:
         make_input(budget=True)  # type: ignore[arg-type]
 
 
+def test_planned_terms_are_deterministic() -> None:
+    provider = _RecordingProvider()
+    result = SourceDiscovery({provider.provider_id: provider}).execute(
+        make_input(terms=("b", "a", "b", "c", "a"))
+    )
+    assert result.status is ExecutionStatus.SUCCESS
+    assert provider.requests[0].terms == ("b", "a", "c")
+
+
+def test_search_budget_limits_logical_scopes() -> None:
+    one = _RecordingProvider(provider_id="p1", hits=())
+    two = _RecordingProvider(provider_id="p2", hits=())
+    three = _RecordingProvider(provider_id="p3", hits=())
+    result = SourceDiscovery({"p1": one, "p2": two, "p3": three}).execute(
+        make_input(terms=("x",), budget=2)
+    )
+    assert len(one.requests) == 1
+    assert len(two.requests) == 1
+    assert three.requests == []  # declared search budget exhausted before this scope
+    assert any(i.error_code == "source.search_budget_exhausted" for i in result.issues)
+    assert result.status is ExecutionStatus.PARTIAL
+
+
+def test_new_input_fields_validation() -> None:
+    source = SourceDiscoveryInput(
+        store_id=_STORE_ID,
+        store_name="가게",
+        branch_name="지점",
+        address="주소",
+        source_types=("web",),
+        authorized_terms=("x",),
+    )
+    assert source.store_name == "가게"
+    assert source.branch_name == "지점"
+    assert source.address == "주소"
+    with pytest.raises(ValidationError):
+        SourceDiscoveryInput(store_id=_STORE_ID, store_name=" x ")
+    with pytest.raises(ValidationError):
+        SourceCandidate(
+            store_id=_STORE_ID, url="https://example.com", found_at=datetime(2026, 1, 1)
+        )
+
+
 @pytest.mark.parametrize(
     ("url", "expected"),
     [
@@ -129,6 +174,20 @@ def test_input_budget_and_term_validation() -> None:
         ("https://user:pass@example.com", _UNSAFE),
         ("https://exa mple.com", _UNSAFE),
         ("https://example.com/\x00", _UNSAFE),
+        ("http://localhost/x", _UNSAFE),
+        ("http://localhost./x", _UNSAFE),
+        ("http://127.0.0.1/", _UNSAFE),
+        ("http://10.0.0.1/", _UNSAFE),
+        ("http://172.16.5.4/", _UNSAFE),
+        ("http://192.168.1.1/", _UNSAFE),
+        ("http://169.254.169.254/latest", _UNSAFE),
+        ("http://0.0.0.0/", _UNSAFE),
+        ("http://[::1]/", _UNSAFE),
+        ("http://[fc00::1]/", _UNSAFE),
+        ("http://[fe80::1]/", _UNSAFE),
+        ("http://host:99999/", _UNSAFE),
+        ("http://host:notaport/", _UNSAFE),
+        ("https://93.184.216.34/", None),
     ],
 )
 def test_url_safety_screen(url: str, expected: str | None) -> None:
@@ -137,6 +196,12 @@ def test_url_safety_screen(url: str, expected: str | None) -> None:
 
 def test_url_safety_screen_non_string() -> None:
     assert url_safety_issue(None) == _UNSAFE  # type: ignore[arg-type]
+
+
+def test_host_names_are_not_dns_resolved_here() -> None:
+    # 순수 스크리닝은 이름 해석을 하지 않는다 — DNS/리디렉션/최종 접속 대상
+    # 검사는 추후 SourceMonitor 전송 경계 명세 사항.
+    assert url_safety_issue("http://internal-corp-example.com/") is None
 
 
 def test_candidate_requires_review_gates() -> None:
@@ -190,6 +255,8 @@ def test_candidate_requires_review_gates() -> None:
 def test_success_candidates_and_defaults() -> None:
     provider = _RecordingProvider()
     result = SourceDiscovery({provider.provider_id: provider}).execute(make_input())
+    provider = _RecordingProvider()
+    result = SourceDiscovery({provider.provider_id: provider}).execute(make_input())
     assert result.status is ExecutionStatus.SUCCESS
     assert [c.url for c in result.candidates] == [
         "https://example.com/cafes/origin",
@@ -237,6 +304,7 @@ def test_same_title_collision_flagged_not_merged() -> None:
     }
     assert any(i.error_code == "source.name_collision" for i in result.issues)
     assert all(c.requires_review for c in result.candidates)
+    assert all("source.name_collision" in c.review_flags for c in result.candidates)
 
 
 def test_duplicate_url_flagged_not_merged() -> None:
@@ -246,6 +314,7 @@ def test_duplicate_url_flagged_not_merged() -> None:
     # The provider returned the same URL twice: flagged, both kept, no merge.
     assert len(result.candidates) == 2
     assert any(i.error_code == "source.duplicate_url" for i in result.issues)
+    assert all("source.duplicate_url" in c.review_flags for c in result.candidates)
 
 
 def test_unsafe_url_flagged() -> None:
@@ -271,6 +340,33 @@ def test_provider_error_partial_without_leaking_message() -> None:
     transport = next(i for i in result.issues if i.error_code == "transport_down")
     assert transport.fingerprint == "flaky:transport_down"
     assert transport.retryable is True
+
+
+class _RaisingProvider:
+    """Structural double that raises an unexpected (non-provider) error."""
+
+    provider_id = "raising"
+    contract_version = "1.0.0"
+
+    def search(self, request: SourceSearchRequest) -> SourceSearchPage:
+        raise RuntimeError("unexpected failure")
+
+
+def test_unexpected_exception_does_not_escape_engine() -> None:
+    healthy = SyntheticSourceSearchProvider(provider_id="healthy")
+    flaky = _RaisingProvider()
+    result = SourceDiscovery({"raising": flaky, "healthy": healthy}).execute(
+        make_input(terms=("origin",))
+    )
+    assert result.status is ExecutionStatus.PARTIAL
+    assert [c.url for c in result.candidates] == [
+        "https://example.com/cafes/origin",
+        "https://example.com/stores/branch-two",
+    ]
+    assert any(
+        i.error_code == "source.provider_unexpected_error" for i in result.issues
+    )
+    assert not any("unexpected failure" in str(issue) for issue in result.issues)
 
 
 def test_page_contract_violation_fails_scope() -> None:
