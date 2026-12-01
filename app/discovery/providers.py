@@ -82,11 +82,15 @@ class ProviderExecutionError(RuntimeError):
         provider_id: str,
         error_code: str = "provider_error",
         retryable: bool = False,
+        http_status: int | None = None,
     ) -> None:
         super().__init__(message)
         self.provider_id = provider_id
         self.error_code = error_code
         self.retryable = retryable
+        #: Structured HTTP status when the final failure came from an HTTP
+        #: response; None for transport-level failures. Never a response body.
+        self.http_status = http_status
 
 
 @runtime_checkable

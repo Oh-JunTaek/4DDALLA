@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import urllib.error
+import urllib.parse
 import urllib.request
 from collections.abc import Callable, Mapping
 from typing import Self
@@ -380,6 +381,8 @@ class TestTransportErrors:
         cases = [
             (429, "http.too_many_requests", True),
             (503, "http.server_error", True),
+            (401, "http.authorization_error", False),
+            (403, "http.permission_error", False),
             (404, "http.client_error", False),
         ]
         for status, code, retryable in cases:
@@ -397,6 +400,28 @@ class TestTransportErrors:
                 provider.search(_request())
             assert excinfo.value.error_code == code
             assert excinfo.value.retryable is retryable
+
+    def test_http_error_surfaces_status_but_not_body(self) -> None:
+        def responder(url: str, params: Mapping[str, str], timeout: float) -> object:
+            raise urllib.error.HTTPError(url, 401, "provider-secret-detail", None, None)
+
+        provider = SemasPlaceProvider(transport=_Transport(responder))
+        with pytest.raises(ProviderExecutionError) as excinfo:
+            provider.search(_request())
+        assert excinfo.value.http_status == 401
+        assert "provider-secret-detail" not in str(excinfo.value)
+
+    def test_params_are_encoded_once(self) -> None:
+        encoded = SemasPlaceProvider._encode_params(
+            {"serviceKey": "a+b/c%d=e", "cx": "127.5"}
+        )
+        assert encoded == urllib.parse.urlencode(
+            {"serviceKey": "a+b/c%d=e", "cx": "127.5"}
+        )
+        # A second pass would differ — pin the single-encoding contract.
+        assert urllib.parse.urlencode(
+            {"serviceKey": "a+b/c%d=e", "cx": "127.5"}
+        ) != urllib.parse.urlencode({"serviceKey": "a%2Bb%2Fc%25d%3De", "cx": "127.5"})
 
     def test_timeout_is_retryable_and_counted(self) -> None:
         def responder(url: str, params: Mapping[str, str], timeout: float) -> object:
@@ -458,7 +483,9 @@ class TestTransportErrors:
 
 
 class TestAuth:
-    def test_missing_key_on_real_path_fails_structured(self, monkeypatch: pytest.MonkeyPatch) -> None:
+    def test_missing_key_on_real_path_fails_structured(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         monkeypatch.delenv("SEMAS_SERVICE_KEY", raising=False)
         provider = SemasPlaceProvider(
             budget=HttpBudget(total_calls=1, max_calls_per_second=100)
@@ -542,7 +569,16 @@ class TestCallBudgetAtTransportBoundary:
                         "pageNo": 1,
                         "numOfRows": 1,
                         "totalCount": 1,
-                        "items": {"item": [{"bizesId": "B-1", "bizesNm": "합성", "lon": 127.1, "lat": 37.5}]},
+                        "items": {
+                            "item": [
+                                {
+                                    "bizesId": "B-1",
+                                    "bizesNm": "합성",
+                                    "lon": 127.1,
+                                    "lat": 37.5,
+                                }
+                            ]
+                        },
                     },
                 }
             }
@@ -555,7 +591,9 @@ class TestCallBudgetAtTransportBoundary:
         provider = SemasPlaceProvider(service_key=KEY)  # transport=None → real path
         with pytest.raises(ProviderExecutionError) as excinfo:
             provider.search(
-                ProviderSearchRequest(center=Coordinate(latitude=37.5, longitude=127.1), radius_m=800)
+                ProviderSearchRequest(
+                    center=Coordinate(latitude=37.5, longitude=127.1), radius_m=800
+                )
             )
         assert excinfo.value.error_code == "budget.not_configured"
         assert provider.http_attempts == ()  # 실제 전송 0
@@ -586,9 +624,7 @@ class TestCallBudgetAtTransportBoundary:
             calls.append(url)
             raise urllib.error.HTTPError(url, 503, "synthetic", {}, None)
 
-        provider = SemasPlaceProvider(
-            transport=failing, budget=budget, max_retries=2
-        )
+        provider = SemasPlaceProvider(transport=failing, budget=budget, max_retries=2)
         monkeypatch: pytest.MonkeyPatch = pytest.MonkeyPatch()
         monkeypatch.delenv("SEMAS_SERVICE_KEY", raising=False)
         with pytest.raises(ProviderExecutionError) as excinfo:

@@ -124,7 +124,9 @@ _RETRYABLE_HTTP = frozenset(
 )
 
 _TRANSPORT_ERROR_MESSAGE = "place-provider transport failure (details withheld)"
-_BUDGET_NOT_CONFIGURED_MESSAGE = "place-provider call budget not configured (real calls disallowed)"
+_BUDGET_NOT_CONFIGURED_MESSAGE = (
+    "place-provider call budget not configured (real calls disallowed)"
+)
 _BUDGET_EXHAUSTED_MESSAGE = "place-provider call budget exhausted"
 _SERVICE_KEY_MISSING_MESSAGE = "place-provider service key not configured"
 _SCHEMA_ERROR_MESSAGE = "place-provider response failed schema validation"
@@ -319,11 +321,19 @@ class SemasPlaceProvider:
     def _default_transport(
         self, url: str, params: Mapping[str, str], timeout: float
     ) -> Any:
-        query = urllib.parse.urlencode(params)
+        # ``params`` are encoded exactly once here (``urlencode``); a
+        # serviceKey must be the raw value from configuration, never
+        # pre-encoded, to avoid double encoding.
+        query = self._encode_params(params)
         request = urllib.request.Request(f"{url}?{query}", method="GET")
         with urllib.request.urlopen(request, timeout=timeout) as response:
             body = response.read()
         return json.loads(body.decode("utf-8"))
+
+    @staticmethod
+    def _encode_params(params: Mapping[str, str]) -> str:
+        """Encode request params once — the sole encoding point (no stacking)."""
+        return urllib.parse.urlencode(params)
 
     def _attempt(self, code: str) -> None:
         """Record one HTTP attempt outcome (counts/retry decision only; no secrets)."""
@@ -331,9 +341,15 @@ class SemasPlaceProvider:
 
     @staticmethod
     def _http_error_code(exc: urllib.error.HTTPError) -> str:
+        #: HTTP 의미 수준의 분류다 — 제공자 계정 사유·정책 사유는 추측하지
+        #: 않는다. 응답 본문은 읽지/보존하지 않는다.
         status = exc.code if isinstance(exc.code, int) else None
         if status == 429:
             return "http.too_many_requests"
+        if status == 401:
+            return "http.authorization_error"
+        if status == 403:
+            return "http.permission_error"
         if status is not None and 500 <= status < 600:
             return "http.server_error"
         if status is not None and 400 <= status < 500:
@@ -360,7 +376,9 @@ class SemasPlaceProvider:
         transport = self._transport or self._default_transport
         attempts = self._max_retries + 1
         last_code = "transport.error"
+        last_http_status: int | None = None
         for attempt in range(attempts):
+            last_http_status = None
             if self._budget is not None and not self._budget.reserve():
                 raise ProviderExecutionError(
                     _BUDGET_EXHAUSTED_MESSAGE,
@@ -373,6 +391,8 @@ class SemasPlaceProvider:
                 self._attempt("http.ok")
                 return payload
             except urllib.error.HTTPError as exc:
+                status = exc.code if isinstance(exc.code, int) else None
+                last_http_status = status
                 last_code = self._http_error_code(exc)
                 self._attempt(last_code)
             except urllib.error.URLError:
@@ -396,14 +416,15 @@ class SemasPlaceProvider:
                     provider_id=self.provider_id,
                     error_code=last_code,
                     retryable=last_code in _RETRYABLE_HTTP,
+                    http_status=last_http_status,
                 ) from None
         raise ProviderExecutionError(  # pragma: no cover - loop always returns/raises
             _TRANSPORT_ERROR_MESSAGE,
             provider_id=self.provider_id,
             error_code=last_code,
             retryable=False,
+            http_status=last_http_status,
         )
-
 
     # -- parsing ---------------------------------------------------------------
 
