@@ -66,6 +66,7 @@ from .contracts import (
     ProviderSearchPage,
     ProviderSearchRequest,
 )
+from .http_budget import BUDGET_EXHAUSTED, BUDGET_NOT_CONFIGURED, HttpBudget
 from .providers import (
     DEFAULT_PROVIDER_CONTRACT_VERSION,
     ProviderExecutionError,
@@ -123,6 +124,8 @@ _RETRYABLE_HTTP = frozenset(
 )
 
 _TRANSPORT_ERROR_MESSAGE = "place-provider transport failure (details withheld)"
+_BUDGET_NOT_CONFIGURED_MESSAGE = "place-provider call budget not configured (real calls disallowed)"
+_BUDGET_EXHAUSTED_MESSAGE = "place-provider call budget exhausted"
 _SERVICE_KEY_MISSING_MESSAGE = "place-provider service key not configured"
 _SCHEMA_ERROR_MESSAGE = "place-provider response failed schema validation"
 _PROVIDER_RESULT_MESSAGE = "place-provider returned an unsuccessful result code"
@@ -258,6 +261,7 @@ class SemasPlaceProvider:
         page_size: int = 1000,
         timeout_seconds: float = _TIMEOUT_SECONDS,
         max_retries: int = 0,
+        budget: HttpBudget | None = None,
         data_use: DataUseRights = DataUseRights.UNKNOWN,
         contract_version: str = DEFAULT_PROVIDER_CONTRACT_VERSION,
         category_mapping: Mapping[str, str] | None = None,
@@ -295,6 +299,7 @@ class SemasPlaceProvider:
         self._page_size = page_size
         self._timeout = timeout_seconds
         self._max_retries = max_retries
+        self._budget = budget
         self._category_mapping = dict(category_mapping or {})
         self._category_filters = dict(category_filters or {})
         self._attempt_codes: list[str] = []
@@ -336,11 +341,33 @@ class SemasPlaceProvider:
         return "http.error"
 
     def _request(self, url: str, params: Mapping[str, str]) -> Any:
-        """Fetch + parse with all attempts allowed; structured error otherwise."""
+        """Fetch + parse with all attempts allowed; structured error otherwise.
+
+        호출 예산(설정된 경우)의 모든 시도가 동일한 총예산에 포함된다. 실제
+        네트워크 경로(``transport`` 미인주입)에서 예산이 설정되지 않았으면
+        호출 자체가 금지된다(입력 대기 상태의 실물 호출 차단). 주입 transport
+        (테스트 경계)에서도 예산이 주어지면 시도가 회계된다. 키·URL·제공자
+        원문은 노출하지 않는다.
+        """
+        real_transport = self._transport is None
+        if real_transport and self._budget is None:
+            raise ProviderExecutionError(
+                _BUDGET_NOT_CONFIGURED_MESSAGE,
+                provider_id=self.provider_id,
+                error_code=BUDGET_NOT_CONFIGURED,
+                retryable=False,
+            )
         transport = self._transport or self._default_transport
         attempts = self._max_retries + 1
         last_code = "transport.error"
         for attempt in range(attempts):
+            if self._budget is not None and not self._budget.reserve():
+                raise ProviderExecutionError(
+                    _BUDGET_EXHAUSTED_MESSAGE,
+                    provider_id=self.provider_id,
+                    error_code=BUDGET_EXHAUSTED,
+                    retryable=False,
+                )
             try:
                 payload = transport(url, params, self._timeout)
                 self._attempt("http.ok")
@@ -360,6 +387,9 @@ class SemasPlaceProvider:
             except Exception:  # noqa: BLE001 - never surface provider text
                 last_code = "transport.error"
                 self._attempt(last_code)
+            finally:
+                if self._budget is not None:
+                    self._budget.release()
             if last_code not in _RETRYABLE_HTTP or attempt + 1 >= attempts:
                 raise ProviderExecutionError(
                     _TRANSPORT_ERROR_MESSAGE,
@@ -373,6 +403,7 @@ class SemasPlaceProvider:
             error_code=last_code,
             retryable=False,
         )
+
 
     # -- parsing ---------------------------------------------------------------
 

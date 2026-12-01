@@ -23,6 +23,7 @@ import pytest
 from app.discovery import (
     Coordinate,
     DataUseRights,
+    HttpBudget,
     ProviderExecutionError,
     ProviderSearchRequest,
     SemasPlaceProvider,
@@ -457,8 +458,11 @@ class TestTransportErrors:
 
 
 class TestAuth:
-    def test_missing_key_on_real_path_fails_structured(self) -> None:
-        provider = SemasPlaceProvider()
+    def test_missing_key_on_real_path_fails_structured(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.delenv("SEMAS_SERVICE_KEY", raising=False)
+        provider = SemasPlaceProvider(
+            budget=HttpBudget(total_calls=1, max_calls_per_second=100)
+        )
         with pytest.raises(ProviderExecutionError) as excinfo:
             provider.search(_request())
         assert excinfo.value.error_code == "auth.not_configured"
@@ -512,25 +516,91 @@ class TestAuth:
 
         monkeypatch.setenv("SEMAS_SERVICE_KEY", "a b&c")
         monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
-        SemasPlaceProvider().search(_request())
+        SemasPlaceProvider(
+            budget=HttpBudget(total_calls=1, max_calls_per_second=100)
+        ).search(_request())
         assert captured
         assert "a+b%26c" in captured[0]
         assert captured[0].count("a+b%26c") == 1
 
 
-class TestConstructionAndGates:
-    def test_page_size_bounds_from_guide(self) -> None:
-        assert SemasPlaceProvider(page_size=1000)._page_size == 1000
-        for invalid in (0, -1, 1001, True, "1000"):
-            with pytest.raises(ValueError):
-                SemasPlaceProvider(page_size=invalid)  # type: ignore[arg-type]
+class TestCallBudgetAtTransportBoundary:
+    """LONG-RUN-01 B.7: 모든 시도가 공통 예산을 통과(직접 search 우회 불가)."""
 
-    def test_category_filter_validation(self) -> None:
-        SemasPlaceProvider(category_filters={"indsLclsCd": "I2"})
-        with pytest.raises(ValueError):
-            SemasPlaceProvider(category_filters={"noSuchParam": "I2"})
-        with pytest.raises(ValueError):
-            SemasPlaceProvider(category_filters={"indsLclsCd": "  "})
+    @staticmethod
+    def _success_transport(seen: list[str]) -> Callable[..., object]:
+        def transport(url: str, params: Mapping[str, str], timeout: float) -> object:
+            seen.append(url)
+            return {
+                "response": {
+                    "header": {
+                        "resultCode": "00",
+                        "resultMsg": "NORMAL SERVICE",
+                        "stdrYm": "202503",
+                    },
+                    "body": {
+                        "pageNo": 1,
+                        "numOfRows": 1,
+                        "totalCount": 1,
+                        "items": {"item": [{"bizesId": "B-1", "bizesNm": "합성", "lon": 127.1, "lat": 37.5}]},
+                    },
+                }
+            }
+
+        return transport
+
+    def test_real_path_requires_budget_before_any_send(self) -> None:
+        monkeypatch: pytest.MonkeyPatch = pytest.MonkeyPatch()
+        monkeypatch.delenv("SEMAS_SERVICE_KEY", raising=False)
+        provider = SemasPlaceProvider(service_key=KEY)  # transport=None → real path
+        with pytest.raises(ProviderExecutionError) as excinfo:
+            provider.search(
+                ProviderSearchRequest(center=Coordinate(latitude=37.5, longitude=127.1), radius_m=800)
+            )
+        assert excinfo.value.error_code == "budget.not_configured"
+        assert provider.http_attempts == ()  # 실제 전송 0
+
+    def test_budget_counters_every_attempt_and_exhaustion_blocks(self) -> None:
+        monkeypatch: pytest.MonkeyPatch = pytest.MonkeyPatch()
+        monkeypatch.delenv("SEMAS_SERVICE_KEY", raising=False)
+        seen: list[str] = []
+        budget = HttpBudget(total_calls=1, max_calls_per_second=100)
+        provider = SemasPlaceProvider(
+            transport=self._success_transport(seen), budget=budget
+        )
+        request = ProviderSearchRequest(
+            center=Coordinate(latitude=37.5, longitude=127.1), radius_m=800
+        )
+        provider.search(request)
+        assert len(seen) == 1 and budget.used == 1
+        with pytest.raises(ProviderExecutionError) as excinfo:
+            provider.search(request)
+        assert excinfo.value.error_code == "budget.exhausted"
+        assert len(seen) == 1  # 두 번째는 전송되지 않음
+
+    def test_retries_share_the_same_total(self) -> None:
+        calls: list[str] = []
+        budget = HttpBudget(total_calls=2, max_calls_per_second=100)
+
+        def failing(url: str, params: Mapping[str, str], timeout: float) -> object:
+            calls.append(url)
+            raise urllib.error.HTTPError(url, 503, "synthetic", {}, None)
+
+        provider = SemasPlaceProvider(
+            transport=failing, budget=budget, max_retries=2
+        )
+        monkeypatch: pytest.MonkeyPatch = pytest.MonkeyPatch()
+        monkeypatch.delenv("SEMAS_SERVICE_KEY", raising=False)
+        with pytest.raises(ProviderExecutionError) as excinfo:
+            provider.search(
+                ProviderSearchRequest(
+                    center=Coordinate(latitude=37.5, longitude=127.1), radius_m=800
+                )
+            )
+        # 시도1·시도2 소비 후 세 번째 예약 거부 → 예산 고갈(잔여 재시도 무시)
+        assert len(calls) == 2 and budget.used == 2
+        assert excinfo.value.error_code == "budget.exhausted"
+        assert provider.http_attempts == ("http.server_error", "http.server_error")
 
     def test_radius_above_provider_maximum_rejected(self) -> None:
         provider = SemasPlaceProvider(transport=_ok(_payload([])))

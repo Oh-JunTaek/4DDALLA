@@ -13,13 +13,14 @@
 
 - 공식 활용가이드 텍스트 확보(사용자 제공 UTF-8 변환본, 확인일 2026-11-30; 174,597B; sha256 `1897a1637a97d6f6381d7d26d8fbd7b05ee0efd4920864322c4a006174b1836f`; 표제 2026.7) → 기술 명세 우선 근거로 반영(P2-STORE-05-adapter-notes.md, semas_provider docstring·P2-STORE-04 addendum). 저장소 미커밋(사용자 제공 자료·원본 재배포 조건 별도 확인 대상).
 - 확인 계약: sdsc2/storeListInRadius, `serviceKey`(URL Encode·중복 주의), `radius`(≤2000)·`cx`/`cy` WGS84·`numOfRows`(≤1000)·`pageNo`·`type`, 선택 업종 필터, 정상 `resultCode` `00`·`stdrYm` 월 기준년월, 문서상 처리 제한·기능별 일일 트래픽(합산 허가로 해석 금지), 분기별 갱신 표기. JSON 래핑·자료형은 실측 검증 지위 유지.
-- 키: `SEMAS_SERVICE_KEY` 환경변수 규칙(코드엔 기본값/예시 키 없음). 2026-11-30 Windows User 스코프 **SET 확인(값 비표시)**; 현 셸 프로세스 미반영. 실제 호출 0회.
+- 키: `SEMAS_SERVICE_KEY` 환경변수 규칙(코드엔 기본값/예시 키 없음). 2026-11-30 Windows User 스코프 **SET 확인(값 비표시)**; 프로세스 상속 여부는 확인 시점·셸에 따라 달랐음(미상속 사례 확인, 재로그인/새 프로세스 반영 확인 필요 — 값 비출력·비기록). 실제 호출 0회.
 - 구현·검증(11-30 + 12-01 PART A): `app/discovery/semas_provider.py`(+export), `app/storage/`(쓰기 서비스 + 읽기 투영), 공유 Enum 2종, ORM, Alembic 003·004. ruff 통과; DB-free+라이브 전체 스위트 라이브 기준 **298 passed·2 skipped**(스킵=옵트인 격리; DATABASE_URL 미설정 CI 조건 별도 282 passed·18 skipped 기록 유지) + 격리 실DB 001→004→001→004 통과 + 오프라인 SQL 방출 확인.
 - 개발 DB 003→004 적용(승인 범위·사전조건 충족 시): 003은 rev 002→003 추가형(기존 기록), **004는 rev 003→004 추가형** — `place_observations` 상세 nullable 컬럼·기존 테이블/데이터 유지·삭제 없음. 백업 = 기존 `4ddalla-20261125.dump`(list rc=0/35) + 003 직전 현행(rc=0/62·17,485B) + 004 직전 현행(rc=0/96·32,337B, `C:\Users\wns53\AppData\Local\4DDALLA\backups\`; 로컬 전용·값 비기록).
 - 읽기 경로(12-01 추가, 읽기 전용): `app/storage/read.py` `find_stores_within` — ref별 최신 허용 관측 1건, 조회 시점 `SERVICE_DISPLAY` 목적 허용·유효기간 내, WGS84 (경도, 위도) 순서 지리 인코딩·미터 거리 정렬·매장 중복 제거, 배치/수집시각/정책/출처 반환. `stores.location`은 저장 서비스가 채우지 않음(관측 중복 정본 없음).
+- 예산 관리기(12-01, B.3/B.7): `app/discovery/http_budget.py` `HttpBudget` — 총량·초당(1초 창)·동시성(직렬화); `SemasPlaceProvider(budget=…)`가 시도별 예약, 예산 미설정 실물경로 구조화 거부, 재시도 동일 총예산 포함 — DB-free 단위·경계 테스트. POC 초기값 100/1·1(자체 안전 제한; 공급자 공식 한도 아님).
 - Docker 운영 권한(2026-11-30): Engine 기동·기존 `4ddalla-db` 기동·연결 확인(≤120초)·승인 검증 재개 — 삭제·재생성·볼륨 삭제·`down -v`·데이터 변경·비밀 출력·무한 재시도·자동 종료 금지(AGENTS.md §3).
-- 잔여: 약관/데이터셋 정책 대조, 실연동(``data_providers``/정책 등록·호출·예산 수치), JSON 래퍼 실측, 업종 맵핑 확정, ID 체계 확인, 서현역 POC 좌표 근거·승인, 네이버·인허가 데이터셋 조사. 운영 관찰(기록·결정 필요): 현행 003 물리에서 ``data_usage_policy_purposes``는 정책 버전당 목적 행 1개(PK=`policy_id`)라 STORAGE·SERVICE_DISPLAY를 한 버전에서 동시 허용 불가 — 버전 분리 운용 또는 별도 설계 결정(003/004 미수정).
-- 금지 유지: 실제 호출은 이 티켓에서도 0회였고, main 병합·PR·배포 없음(승인 필요). 비밀정보 비기록.
+- 잔여: 약관/데이터셋 정책 대조, 실연동(data_providers/정책 등록·호출·예산 수치), JSON 래퍼 실측, 업종 맵핑 확정, ID 체계 확인, 서현역 POC 좌표 근거·승인, 네이버·인허가 데이터셋 조사. 운영 관찰(기록·결정 필요): 현행 003 물리에서 `data_usage_policy_purposes`는 정책 버전당 목적 행 1개(PK=`policy_id`)라 STORAGE·SERVICE_DISPLAY를 한 버전에서 동시 허용 불가 — 버전 분리 운용 또는 별도 설계 결정(003/004 미수정).
+- 금지 유지: 실제 호출은 전 구간 0회였고, main 병합·PR·배포 없음(승인 필요). 비밀정보 비기록.
 
 
 ## A. 프로젝트 개요

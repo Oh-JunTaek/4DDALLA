@@ -22,6 +22,12 @@ from .contracts import (
     StoreDiscoveryResult,
 )
 from .coordinator import DATA_USE_UNCONFIRMED_ISSUE_CODE, StoreDiscovery
+from .http_budget import (
+    BUDGET_EXHAUSTED,
+    BUDGET_NOT_CONFIGURED,
+    POC_BUDGET_PARAMS,
+    HttpBudget,
+)
 from .providers import (
     DEFAULT_PROVIDER_CONTRACT_VERSION,
     SYNTHETIC_PLACES,
@@ -40,11 +46,14 @@ from .semas_provider import (
 )
 
 __all__ = [
+    "BUDGET_EXHAUSTED",
+    "BUDGET_NOT_CONFIGURED",
     "CANDIDATE_DUPLICATE_STATUS_VALUES",
     "CROSS_PROVIDER_DUPLICATE_KEY_UNDEFINED",
     "DATASET_ID",
     "DATA_USE_UNCONFIRMED_ISSUE_CODE",
     "DEFAULT_PROVIDER_CONTRACT_VERSION",
+    "POC_BUDGET_PARAMS",
     "SEMAS_BASE_ENDPOINT",
     "SEMAS_OPERATION",
     "SEMAS_PROVIDER_ID",
@@ -54,6 +63,7 @@ __all__ = [
     "Coordinate",
     "DataUseRights",
     "EvidenceKind",
+    "HttpBudget",
     "PlaceSearchProvider",
     "ProviderExecutionError",
     "ProviderPlace",

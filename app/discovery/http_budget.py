@@ -1,0 +1,117 @@
+"""공통 호출 예산 관리자 — 실제 외부 호출 경계 강제 (LONG-RUN-01 PART B.7).
+
+공단 실API(P2-STORE-07) 같은 실제 HTTP 호출은 **모든 시도가 예산 관리기를
+통과**해야 한다:
+
+- 페이지 단위 재시도 제한만으로는 전체 예산을 보장하지 못하므로, 실제 전송
+  경계에서 시도마다 1단위를 예약한다(래핑된 transport);
+- 초당 상한은 1초 토큰 창으로, 동시성은 직렬화로 강제한다;
+- 총량·초당·동시성 상한 도달 시 예약이 거부되어 호출이 일어나지 않는다;
+- 재시도·오류 등 모든 시도가 같은 총예산에 포함된다.
+
+기본값은 이번 POC의 **자체 안전 제한**이며 공급자 공식 한도가 아니다. 실제 값·
+서비스 정책은 공급자 공식 자료·승인 근거로 확정한다.
+"""
+
+from __future__ import annotations
+
+import threading
+import time
+
+__all__ = ["BUDGET_EXHAUSTED", "BUDGET_NOT_CONFIGURED", "POC_BUDGET_PARAMS", "HttpBudget"]
+
+# 구조적 오류 코드(비밀정보 없음)
+BUDGET_EXHAUSTED = "budget.exhausted"
+BUDGET_NOT_CONFIGURED = "budget.not_configured"
+
+#: LONG-RUN-01 PART B.3 초기 안전 예산 — 자체 POC 제한(공급자 공식 한도 아님).
+#: 실제 한도·동시성·기능별 수치는 공급자 공식 자료·승인 근거로 확정한다.
+POC_BUDGET_PARAMS: dict[str, float] = {
+    "total_calls": 100.0,
+    "max_calls_per_second": 1.0,
+    "max_concurrent": 1.0,
+}
+
+
+class HttpBudget:
+    """호출 횟수·초당·동시성 상한을 갖는 스레드 안전 예산.
+
+    `reserve()` 성공 시 1단위가 즉시 소비된다(호출 시도 회계). 레이트 창
+    도달 시 다음 창까지 대기(미스라이브러리 주입 가능 — 테스트는 실제 잠
+    없이 검증). 동시성은 직렬화(락)로 강제되어 상한 초과가 없다.
+    """
+
+    def __init__(
+        self,
+        *,
+        total_calls: int,
+        max_calls_per_second: float,
+        max_concurrent: int = 1,
+        clock=time.monotonic,
+        sleeper=time.sleep,
+    ) -> None:
+        for name, value, minimum in (
+            ("total_calls", total_calls, 0),
+            ("max_concurrent", max_concurrent, 1),
+        ):
+            if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
+                raise ValueError(f"{name} must be an int >= {minimum}")
+        if (
+            isinstance(max_calls_per_second, bool)
+            or not isinstance(max_calls_per_second, (int, float))
+            or max_calls_per_second <= 0
+        ):
+            raise ValueError("max_calls_per_second must be a positive number")
+        self.total = total_calls
+        self.rate = float(max_calls_per_second)
+        self.max_concurrent = max_concurrent
+        self._clock = clock
+        self._sleeper = sleeper
+        self._lock = threading.Lock()
+        self._used = 0
+        self._active = 0
+        self._window_started = clock()
+        self._window_used = 0
+
+    @property
+    def used(self) -> int:
+        with self._lock:
+            return self._used
+
+    @property
+    def remaining(self) -> int:
+        with self._lock:
+            return self.total - self._used
+
+    def reserve(self) -> bool:
+        """예산 내 예약 시도(성공 시 1단위 소비). 실패 시 실제 호출 금지."""
+        with self._lock:
+            if self._used >= self.total:
+                return False
+            if self._active >= self.max_concurrent:
+                return False
+            now = self._clock()
+            if now - self._window_started >= 1.0:
+                self._window_started = now
+                self._window_used = 0
+            if self._window_used >= self.rate:
+                # 레이트 창 도달: 다음 창까지 대기 후 재확인 — 그래도 초과면 거부.
+                wait = 1.0 - (self._clock() - self._window_started)
+                if wait > 0:
+                    self._sleeper(wait)
+                now = self._clock()
+                if now - self._window_started >= 1.0:
+                    self._window_started = now
+                    self._window_used = 0
+                if self._window_used >= self.rate:
+                    return False
+            self._used += 1
+            self._active += 1
+            self._window_used += 1
+            return True
+
+    def release(self) -> None:
+        """동시성 회계만 반납(사용량은 소비로 남는다)."""
+        with self._lock:
+            if self._active > 0:
+                self._active -= 1
