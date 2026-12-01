@@ -12,7 +12,7 @@
 | B | P2-STORE-07 공단 실API 연동 (권한 확인·예산 관리기·smoke·어댑터 수정·공식 업종 목록) | PARTIAL (B.1 확인·B.2 근거조사·B.3/B.7 예산 관리기·배선·테스트·문서 완료; smoke 1회 client-error 중단 — 실호출/어댑터 실측/업종맵/권한 확정 잔여) |
 | C | P2-STORE-08 서현역 실데이터 POC | not-started |
 | D | P2-STORE-09 수집 실행기·조회 API·변경 수집 검토 | COMPLETE — 러너·읽기 전용 조회 API·표시 투영 구현·검증 (커밋 `8bf7b62`, develop 푸시·원격 일치) |
-| E | P3-SOURCE-01 SourceDiscovery 최초 구현 | not-started |
+| E | P3-SOURCE-01 SourceDiscovery 최초 구현 | COMPLETE — 계약·엔진·합성 제공자·DB-free 테스트 (커밋 `e56141e`, 푸시·원격 일치 확인) |
 
 ## PART A — 세부 완료 조건 / 진행
 
@@ -43,12 +43,22 @@
 - [x] 표시 투영: `get_store_view`(지정 매장)·`find_stores_within`(반경·거리순, 중복 제거) — 권한 확인 최신 관측 기준, 저장 게이트와 별개.
 - [x] 커밋 `8bf7b62`(+푸시·원격 일치), ruff clean, DB-free 309 passed·19 skipped, 라이브 326 passed·2 skipped·실패 0.
 
+## PART E — 세부 완료 조건 / 진행
+
+- [x] E 사전 확인: AGENTS·HANDOFF·LONG-RUN-01·ENGINE_SPEC(§4)·ARCHITECTURE·DECISIONS(OPEN-005)·실제 Git 상태 대조.
+- [x] E.1 계약·인터페이스: `app/discovery/source_contracts.py` — `SourceDiscoveryInput`(매장/브랜드 내부 ID·권한 확보 용어·기존 공식 링크·검색 예산)·`SourceCandidate`/`SourceDiscoveryResult`·`SourceSearchPage`·`SourceSearchProvider`; 공유 Enum(`SourceIdentityStatus`·`CollectionPermissionStatus`) 재사용. 실제 검색 공급자·네트워크·크롤·OCR/LLM·유료 연동·영속화 없음(OPEN-005).
+- [x] E.2 엔진: `app/discovery/source_discovery.py` `SourceDiscovery` — 레지스트리 키 검증, 용어 기반 검색, URL 안전성 스크리닝, 같은 제목 충돌/정확 URL 중복 플래그(병합 없음), 공식성 자동 판정 금지(기본 `REVIEW_REQUIRED`; 순위·유사도·모델 신뢰도는 비증거), `ALLOWED` 자동 가정 금지·미확인 플래그, 제공자 계약·식별 게이트, 오류 구조화 이슈(메시지 비노출), 예산은 공급자 소유.
+- [x] E.3 합성 제공자 + DB-free 테스트: `SyntheticSourceSearchProvider`, `tests/test_source_discovery.py` — 네트워크·무작위·파일 없음.
+- [x] 검증: 변경 파일 ruff clean·format clean; DB-free 336 passed·19 skipped, 라이브 353 passed·2 skipped·실패 0.
+- [x] 커밋 `e56141e` — 푸시·원격 일치.
+
 ## 커밋 기록 (develop, 2026-12-01)
 
 - PART A: `e203e54`(구현·검증) + `6436f81`(트래커 정리) — 푸시·원격 일치.
 - PART B: `876c85c`(예산 관리기·배선·테스트) + `d3129e4`(smoke 결과·권한 근거·기록) — 푸시·원격 일치.
 - PART D: `8bf7b62` — 푸시·원격 일치.
-- PART C·E: 미착수(PART C = 좌표 공식 근거·키·예산 99 잔여 등 선행 조건).
+- PART E: `e56141e` — 푸시·원격 일치.
+- PART C: 미착수(좌표 공식 근거·키·예산 99 잔여 등 선행 조건).
 
 ## B-2 — 실제 데이터 이용 권한: 공식 근거 기록 (2026-12-01 조사)
 
