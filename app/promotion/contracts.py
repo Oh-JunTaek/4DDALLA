@@ -76,11 +76,16 @@ class EvidenceAnchor(ContractModel):
     ``target`` is a ``ContentBlock.block_id`` or, for image-only evidence, an
     image id present in ``ContentEvidence.images``.  The quote is retained for
     review and audit; it never overrides the canonical extracted value.
+
+    ``item_index``, when present, ties a price or quantity anchor to one
+    extracted line item; this prevents an evidence quote for one item being
+    reused as the proof for another item in a multi-item offer.
     """
 
     target: str = Field(min_length=1)
     quote: str = Field(min_length=1)
     field: str | None = None
+    item_index: Annotated[int, Field(ge=0)] | None = None
 
 
 class ExtractedItem(ContractModel):
@@ -178,6 +183,10 @@ class PromotionCandidate(PromotionCandidateDraft):
 
     candidate_id: UUID = Field(default_factory=uuid4)
     version: Annotated[StrictInt, Field(ge=1)] = CANDIDATE_VERSION
+    # Optional brand attribution, populated by trusted enrichment before
+    # matching.  It is not a model-supplied field and is only an applicability
+    # guard; the promotion's own brand decision still needs evidence.
+    brand_id: UUID | None = None
     # The extractor writes this binding; a model proposal cannot invent it.
     # They are optional on the draft so extraction tests and pre-extraction
     # drafts remain simple, while production candidates always carry them.

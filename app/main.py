@@ -18,6 +18,8 @@ from app.db.dependencies import (
     database_unavailable_handler,
 )
 from app.db.errors import DatabaseConfigurationError, DatabaseUnavailableError
+from app.promotions_api import promotions_api_enabled
+from app.promotions_api import router as promotions_router
 from app.stores_api import router as stores_router
 from app.stores_api import stores_api_enabled
 
@@ -39,6 +41,10 @@ app.add_exception_handler(DatabaseConfigurationError, database_configuration_han
 # 개발/운영 검증용 매장 조회는 기본 비노출: 명시적 개발 모드에서만 마운트한다.
 if stores_api_enabled():
     app.include_router(stores_router)
+
+# Discount publication is a separate development surface; it is dark by default.
+if promotions_api_enabled():
+    app.include_router(promotions_router)
 
 
 @app.get("/health")

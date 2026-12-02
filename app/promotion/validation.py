@@ -122,6 +122,37 @@ def _named_field_issue(
     tokens = _numeric_tokens(quote)
 
     if field in {"item.name", "name", "product"}:
+        if anchor.item_index is not None:
+            if anchor.item_index >= len(candidate.items):
+                _check(
+                    checks,
+                    "evidence.item_index_out_of_range",
+                    CheckOutcome.REVIEW,
+                    "the item-level anchor references an item outside the candidate",
+                )
+                return
+            target = candidate.items[anchor.item_index]
+            if target.name and target.name.strip():
+                try:
+                    target_name = normalized_block_text(
+                        ContentBlock(
+                            block_id="item",
+                            kind=ContentBlockKind.TEXT,
+                            text=target.name,
+                        )
+                    )
+                except ValueError:
+                    target_name = ""
+            else:
+                target_name = ""
+            if not target_name or target_name not in quote:
+                _check(
+                    checks,
+                    "evidence.item_evidence_mismatch",
+                    CheckOutcome.REVIEW,
+                    "the item-level anchor does not mention its indexed item",
+                )
+            return
         names: set[str] = set()
         for item in candidate.items:
             if not item.name or not item.name.strip():
@@ -147,13 +178,26 @@ def _named_field_issue(
             )
         return
 
-    expected: tuple[int, ...] = ()
+    item_index = anchor.item_index
+    chosen_items = (
+        [candidate.items[item_index]]
+        if item_index is not None and item_index < len(candidate.items)
+        else ([] if item_index is not None else list(candidate.items))
+    )
+    if item_index is not None and item_index >= len(candidate.items):
+        _check(
+            checks,
+            "evidence.item_index_out_of_range",
+            CheckOutcome.REVIEW,
+            "the price or quantity anchor references an item outside the candidate",
+        )
+        return
     if field in _NAMED_PRICE_FIELDS:
         expected = tuple(
             sorted(
                 {
                     price
-                    for item in candidate.items
+                    for item in chosen_items
                     for price in (
                         item.list_price_krw
                         if field not in {"sale_price_krw", "sale_price"}
@@ -166,9 +210,27 @@ def _named_field_issue(
         if expected and not any(price in tokens for price in expected):
             _check(
                 checks,
-                "evidence.field_value_mismatch",
+                "evidence.item_price_mismatch"
+                if anchor.item_index is not None
+                else "evidence.field_value_mismatch",
                 CheckOutcome.REVIEW,
-                "the price anchor does not contain the extracted price",
+                "the price anchor does not contain the indexed item's price"
+                if anchor.item_index is not None
+                else "the price anchor does not contain the extracted price",
+            )
+        if (
+            anchor.item_index is not None
+            and expected == ()
+            and any(
+                item.list_price_krw is not None or item.sale_price_krw is not None
+                for item in chosen_items
+            )
+        ):
+            _check(
+                checks,
+                "evidence.price_evidence_missing",
+                CheckOutcome.REVIEW,
+                "the indexed item's price has no matching evidence token",
             )
         return
 
@@ -177,7 +239,7 @@ def _named_field_issue(
             sorted(
                 {
                     quantity
-                    for item in candidate.items
+                    for item in chosen_items
                     for quantity in (
                         item.free_quantity
                         if field == "free_quantity"
@@ -190,9 +252,23 @@ def _named_field_issue(
         if expected and not any(quantity in tokens for quantity in expected):
             _check(
                 checks,
-                "evidence.field_value_mismatch",
+                "evidence.item_quantity_mismatch",
                 CheckOutcome.REVIEW,
-                "the quantity anchor does not contain the extracted quantity",
+                "the quantity anchor does not contain the indexed item's quantity",
+            )
+        if (
+            anchor.item_index is not None
+            and expected == ()
+            and any(
+                item.free_quantity is not None or item.purchase_quantity is not None
+                for item in chosen_items
+            )
+        ):
+            _check(
+                checks,
+                "evidence.quantity_evidence_missing",
+                CheckOutcome.REVIEW,
+                "the indexed item's quantity has no matching evidence token",
             )
         return
 
@@ -201,7 +277,7 @@ def _named_field_issue(
             sorted(
                 {
                     item.claimed_discount_percent
-                    for item in candidate.items
+                    for item in chosen_items
                     if item.claimed_discount_percent is not None
                 }
             )
@@ -282,30 +358,42 @@ class PromotionValidator:
                 "the supplied content no longer reproduces its declared hash",
             )
 
-        if (
-            candidate.content_id is not None
-            and candidate.content_id != evidence.content_id
-        ):
+        if candidate.content_id is None:
+            _check(
+                checks,
+                "candidate.content_id_missing",
+                CheckOutcome.REVIEW,
+                "the candidate is not bound to a content id",
+            )
+        elif candidate.content_id != evidence.content_id:
             _check(
                 checks,
                 "candidate.content_id_mismatch",
                 CheckOutcome.REVIEW,
                 "the candidate was bound to a different content version",
             )
-        if (
-            candidate.content_version is not None
-            and candidate.content_version != evidence.version_number
-        ):
+        if candidate.content_version is None:
+            _check(
+                checks,
+                "candidate.content_version_missing",
+                CheckOutcome.REVIEW,
+                "the candidate is not bound to a content version",
+            )
+        elif candidate.content_version != evidence.version_number:
             _check(
                 checks,
                 "candidate.content_version_mismatch",
                 CheckOutcome.REVIEW,
                 "the candidate was bound to a different content version number",
             )
-        if (
-            candidate.content_hash is not None
-            and candidate.content_hash != evidence.content_hash
-        ):
+        if candidate.content_hash is None:
+            _check(
+                checks,
+                "candidate.content_hash_missing",
+                CheckOutcome.REVIEW,
+                "the candidate is not bound to a content hash",
+            )
+        elif candidate.content_hash != evidence.content_hash:
             _check(
                 checks,
                 "candidate.content_hash_mismatch",

@@ -113,16 +113,24 @@ work, e.g.:
 An empty result is valid, not an error. A temporary fixture must not be reported
 to users as production data.
 
-## Planned Discount Publication (not implemented)
+## Development Discount Publication (gated; not public)
 
-`LONG-RUN-06` added a server-side publication decision, but **no discount
-endpoint is exposed in this workspace**. The existing `/api/v1/stores` contract
-remains unchanged. The following is a synthetic projection for frontend design
-and a candidate future API response; it is not a production claim that a store
-is currently discounted.
+`LONG-RUN-06` added the server-side publication decision, and `LONG-RUN-07`
+added a **separate, opt-in development endpoint**. The implementation exists at
+`GET /api/v1/promotions` and `GET /api/v1/promotions/stores/{store_id}`, but the
+router is not mounted unless `4DDALLA_PROMOTIONS_API_ENABLED=1` is set. This is
+an operational/development surface, not a public discount API and not a
+frontend product contract. The existing `/api/v1/stores` contract remains
+unchanged and still contains no promotion, price, or coupon fields.
 
-`PublicDiscountProjection` contains the fields below. A future endpoint would
-likely wrap them in a response family separate from `/api/v1/stores`:
+The endpoint returns persisted publication projections only. It does not run
+OCR, an LLM, an extractor, a validator, or a crawler in the request path. The
+following is a synthetic projection for frontend design; it is not a claim
+that any real store is currently discounted.
+
+`PublicDiscountProjection` contains the fields below. The development endpoint
+wraps them under `{center, radius_m, stores, count}`; each store object groups
+its promotions.
 
 ```json
 {
@@ -165,13 +173,13 @@ Forward-compatible rules:
 - `time_windows` and `conditions` describe applicability; they do not imply that the store is open at the current moment.
 - `applicability` is `CONFIRMED`, `UNCERTAIN`, or `EXCLUDED`.
 - Internal OCR fragments, model/version metadata, `unresolved_fields`, `issues`, and reviewer notes are never included.
-- The example dates and all identifiers are synthetic. The API endpoint does not yet exist; do not render this fixture as live data.
+- The example dates and all identifiers are synthetic. The endpoint returns only persisted projections that are currently eligible; this fixture is not live data.
 
 ## Current Gaps / Not Included
 
 - No cursor pagination; use `limit` and the current bounded response.
 - No category taxonomy endpoint; `category` is caller-supplied text.
-- No promotion/coupon/price fields in the current store endpoint; the planned publication projection above is separate and not yet exposed.
+- No promotion/coupon/price fields in the current store endpoint; `/api/v1/promotions` is a separate, opt-in development surface and is not mounted by default.
 - No write endpoint: this API is read-only.
 - No OCR/LLM/text extraction in this path.
 - Frontend-side fixtures, route registration, and visual design remain outside the

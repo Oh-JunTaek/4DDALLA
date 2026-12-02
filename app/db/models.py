@@ -489,9 +489,38 @@ class PlaceObservation(Base):
         sa.UniqueConstraint(
             "batch_id", "ref_id", name="uq_place_observations_batch_ref"
         ),
-        sa.CheckConstraint(
-            "(latitude IS NULL OR longitude IS NULL)"
-            " OR (latitude BETWEEN -90 AND 90 AND longitude BETWEEN -180 AND 180)",
-            name="ck_place_observations_coordinates",
-        ),
     )
+
+
+# Persistence/extension models live in their own module to keep this file
+# focused on the core domain.  They are re-exported here so callers can keep
+# using ``app.db.models``.
+from . import (
+    models_persistence,  # noqa: F401
+    models_promotion,  # noqa: F401
+)
+from .models_persistence import (  # noqa: F401
+    CollectionAttempt,
+    CollectionJob,
+    ContentAccessEvent,
+    ContentAsset,
+    ContentBlock,
+    ContentVersion,
+    ErrorEvent,
+    ExtractionCandidate,
+    ExtractionRun,
+    SourceCheckpoint,
+    SourceContent,
+)
+from .models_promotion import (  # noqa: F401
+    Promotion,
+    PromotionEvidence,
+    PromotionItem,
+    PromotionRevision,
+    PromotionRule,
+    PromotionScope,
+    PromotionStoreRule,
+    PublicationRecord,
+    StorePromotion,
+    ValidationResult,
+)

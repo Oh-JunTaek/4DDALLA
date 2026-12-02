@@ -9,6 +9,7 @@ boundary; no raw OCR or model output is copied into the projection.
 
 from __future__ import annotations
 
+import re
 from datetime import UTC, datetime
 from enum import StrEnum
 from uuid import UUID
@@ -38,6 +39,10 @@ class StoreOperationalState(StrEnum):
 
 
 StoreOperationalStatus = StoreOperationalState
+
+_TIME_WINDOW_RANGE_RE = re.compile(
+    r"(\d{1,2}):(\d{2})\s*(?:-|–|—|~|～|to)\s*(\d{1,2}):(\d{2})"
+)
 
 
 class PublicationPermission(StrEnum):
@@ -166,6 +171,8 @@ class PublicationService:
             reasons.append("publication.explicitly_excluded")
         if context.operational_state is StoreOperationalState.CLOSED:
             reasons.append("publication.store_closed")
+        elif context.operational_state is StoreOperationalState.UNKNOWN:
+            reasons.append("publication.store_state_unknown")
         if context.emergency_blocked:
             reasons.append("publication.emergency_block")
         if context.cancelled:
@@ -190,7 +197,7 @@ class PublicationService:
             or applicability.store_id != context.store_id
             or validation.status is not PromotionValidationStatus.VALIDATED
             or applicability.status is StoreApplicabilityStatus.EXCLUDED
-            or context.operational_state is StoreOperationalState.CLOSED
+            or context.operational_state is not StoreOperationalState.OPEN
             or context.emergency_blocked
             or context.cancelled
             or context.display_permission
@@ -231,6 +238,12 @@ class PublicationService:
 
         if applicability.status is StoreApplicabilityStatus.UNCERTAIN:
             reasons.append("publication.applicability_uncertain")
+            return PublicationResult(
+                bucket=PublicationBucket.UNCERTAIN_LIST, reason_codes=tuple(reasons)
+            )
+
+        if self._unresolved_time_windows(candidate.time_windows):
+            reasons.append("publication.time_window_unresolved")
             return PublicationResult(
                 bucket=PublicationBucket.UNCERTAIN_LIST, reason_codes=tuple(reasons)
             )
@@ -298,3 +311,8 @@ class PublicationService:
             source_url=context.source_url,
             verified_at=validation.validated_at,
         )
+
+    @staticmethod
+    def _unresolved_time_windows(time_windows: tuple[str, ...]) -> bool:
+        """A window without a parseable clock range cannot be treated as open."""
+        return any(not _TIME_WINDOW_RANGE_RE.search(window) for window in time_windows)

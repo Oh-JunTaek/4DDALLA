@@ -218,10 +218,34 @@ def test_expired_display_permission_is_hidden() -> None:
     assert "publication.display_expired" in result.reason_codes
 
 
+def test_unknown_store_state_is_not_publicly_available() -> None:
+    result = _evaluate(operational_state=StoreOperationalState.UNKNOWN)
+    assert result.bucket.value == "HIDDEN"
+    assert "publication.store_state_unknown" in result.reason_codes
+
+
 def test_unknown_period_is_neither_confirmed_nor_ended() -> None:
     result = _evaluate(start_at=None, end_at=None)
     assert result.bucket.value == "UNCERTAIN_LIST"
     assert "publication.period_incomplete" in result.reason_codes
+
+
+def test_unresolved_time_window_is_not_confirmed() -> None:
+    candidate = _candidate(
+        start_at=datetime(2026, 12, 1, tzinfo=UTC),
+        end_at=datetime(2026, 12, 31, tzinfo=UTC),
+    )
+    candidate.time_windows = ("멤버십 회원·금요일 추첨",)
+    store_id = uuid4()
+    result = PublicationService().evaluate(
+        candidate,
+        _validation(candidate),
+        _applicability(candidate, store_id),
+        _context(store_id=store_id),
+        now=datetime(2026, 12, 5, tzinfo=UTC),
+    )
+    assert result.bucket.value == "UNCERTAIN_LIST"
+    assert "publication.time_window_unresolved" in result.reason_codes
 
 
 def test_operator_approved_unknown_period_can_be_confirmed() -> None:

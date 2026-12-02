@@ -1,8 +1,8 @@
 # 4 DDALLA — Data Model
 
 - Version: 1.0.0
-- Status: LOGICAL_SCHEMA_BASELINED; physical SQL DDL and migrations **not yet verified**
-- Last updated: 2026-11-11
+- Status: LOGICAL_SCHEMA_BASELINED; 물리 스키마는 Alembic 001~007까지 존재하며, 006/007은 2026-12-02 추가형·격리 검증 후 개발 DB에 적용됐다
+- Last updated: 2026-12-02
 
 ## 1. 무결성 원칙
 
@@ -99,4 +99,10 @@
 
 ## 8. P1에서 확정할 물리 스키마 항목
 
-전체 SQL DDL·Alembic 마이그레이션, 정규화 URL 유일성, provider별 관측 TTL, 동시 검수/갱신 충돌, 대용량 이미지 저장, 각 테이블의 CHECK·FK·인덱스와 마이그레이션 롤백. 이 문서는 **구조 계약 기준**이지 이미 실행·검증한 DB 스키마가 아니다.
+전체 SQL DDL·Alembic 마이그레이션, 정규화 URL 유일성, provider별 관측 TTL, 동시 검수/갱신 충돌, 대용량 이미지 저장, 각 테이블의 CHECK·FK·인덱스와 마이그레이션 롤백. 이 문서는 **구조 계약 기준**이지 이미 실행·검증한 DB 스키마가 아니다. (LONG-RUN-07에서 006·007의 물리 구현·격리 왕복·개발 DB 적용이 별도로 수행됨; 이 문서의 논리 명칭은 그대로 기준선으로 남는다.)
+
+## 9. LONG-RUN-07 물리 구현 보충
+
+- Alembic 006/007은 위 논리 엔티티의 일부를 물리화한 것이며, 이 문서의 논리 모델을 전부 기계적으로 1:1 복제한 것은 아니다. `content_access_events`(목적/권한/철회 감사), `extraction_runs`·`extraction_candidates`(실행 영수증과 후보 원문), `collection_attempts`(시도별 상태), `error_events`(모든 실패 집계), `publication_records`(판정 시점·공개 버킷·projection 스냅샷)는 각각 별도 이력/감사 테이블로 분리됐다.
+- `publication_records.idempotency_key`는 `(promotion, store, revision, bucket, projection/decision)` 결정의 멱등성 경계이며 `UNIQUE` 제약을 가진다. `collection_jobs`는 `(job_type, idempotency_key)` UNIQUE와 lease/attempt 상태를 사용한다.
+- 007의 `promotion_items`·`promotion_rules`·`promotion_scopes`·`promotion_store_rules`·`promotion_evidence`·`validation_results`는 예약된 물리 테이블이다. 현재 파이프라인은 후보 JSON, validation 요약, 매장 판정, 공개 결정을 한 revision/판정/기록 row에 반영하며, 위 개별 테이블의 row별 물질화는 후속 범위다. 이벤트와 검증된 콘텐츠의 논리적 다대다 관계도 아직 별도 연결 테이블로 전개되지 않았다.

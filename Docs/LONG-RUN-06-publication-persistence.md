@@ -45,7 +45,9 @@ LONG-RUN-06은 `StorePromotionMatcher`와 `PublicationService`를 실행 가능�
 
 confirmed_list projection은 최신 앱 API payload와 분리될 수 있으므로, 불필요한 내부 필드가 외부로 새어 나가지 않도록 publication_records에도 공개가 허용된 값만 보관한다.
 
-## 5. Alembic 변경 순서 제안 (미적용)
+## 5. Alembic 변경 순서 제안과 실제 revision
+
+아래 순서는 설계 시점의 제안이며, 실제 구현에서는 의존성을 확인한 뒤 두 개의 추가형 revision으로 나뉘었다(2026-12-02). 006은 content·extraction·queue, 007은 promotion/publication이다. `001`–`005`는 수정하지 않았다.
 
 현재 `001`–`005` 이후를 한 번에 "006"으로 합치지 말고, 롤백/재적용의 검증 비용을 줄이도록 별도의 두 단계로 나누는 편이 안전하다. 아래는 설계 제안이며, 아직 디렉터리/파일 생성 단계도 아니다.
 
@@ -71,4 +73,4 @@ confirmed_list projection은 최신 앱 API payload와 분리될 수 있으므�
 - `PublicationService`의 HIDDEN/UNCERTAIN 전환이 기존 projection 캐시를 즉시 무효화해야 한다.
 - `promotion_revisions`의 `status`는 `VALIDATED`/`REVIEW_REQUIRED`만으로 표현하지 않는다. 시점과 당시의 판정을 보존할 수 있도록 `validated_at`과 `validation_status`를 별도 컬럼으로 두는 편이 이력성을 잃지 않는다.
 
-이 설계의 구현은 다음 트랙(별도 승인)이며, 이번 작업의 코드는 실제 테이블에 쓰지 않는다.
+이 설계의 구현은 별도 승인 트랙이었으며, 2026-12-02에 006·007 추가형 revision으로 실제 테이블에 놓였다. 다만 `promotion_items`·`promotion_rules`·`promotion_scopes`·`promotion_store_rules`·`promotion_evidence`·`validation_results`와 이벤트별 N:M 연결의 row 물질화는 후속 범위이고, 현 쓰기 경로는 revision 요약·`store_promotions`·`publication_records`에 집중한다.

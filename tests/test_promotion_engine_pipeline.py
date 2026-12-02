@@ -105,6 +105,8 @@ def test_extraction_validator_matcher_and_publication_chain() -> None:
     assert extracted.execution_status.value == "SUCCESS"
     assert len(extracted.candidates) == 1
     candidate = extracted.candidates[0]
+    event_brand_id = uuid4()
+    candidate.brand_id = event_brand_id
 
     validation = PromotionValidator().validate(
         candidate,
@@ -116,7 +118,7 @@ def test_extraction_validator_matcher_and_publication_chain() -> None:
     store = StoreIdentityEvidence(
         store_id=uuid4(),
         display_name="Synthetic Store",
-        brand_id=None,
+        brand_id=event_brand_id,
         identity_verified=True,
         evidence_refs=("store-match-1",),
     )

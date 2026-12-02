@@ -24,6 +24,8 @@ from app.promotion.contracts import PromotionCandidate, PromotionValidationResul
 REASON_REVISION_MISMATCH = "matching.revision_mismatch"
 REASON_VALIDATION_NOT_VALIDATED = "matching.validation_not_validated"
 REASON_IDENTITY_UNVERIFIED = "matching.store_identity_unverified"
+REASON_BRAND_UNVERIFIED = "matching.brand_identity_unverified"
+REASON_BRAND_MISMATCH = "matching.brand_mismatch"
 REASON_SCOPE_UNKNOWN = "matching.scope_unknown"
 REASON_SCOPE_INCOMPLETE = "matching.scope_incomplete"
 REASON_EXCLUSION_INCOMPLETE = "matching.exclusion_list_incomplete"
@@ -105,6 +107,15 @@ class StorePromotionMatcher:
         if store.identity_verified is not True:
             reason_codes.append(REASON_IDENTITY_UNVERIFIED)
 
+        brand_identity_known = (
+            candidate.brand_id is not None and store.brand_id is not None
+        )
+        if not brand_identity_known:
+            reason_codes.append(REASON_BRAND_UNVERIFIED)
+        elif candidate.brand_id != store.brand_id:
+            reason_codes.append(REASON_BRAND_MISMATCH)
+        brand_match = brand_identity_known and candidate.brand_id == store.brand_id
+
         store_name = store.display_name
         excluded_label = next(
             (
@@ -125,30 +136,45 @@ class StorePromotionMatcher:
 
         confirmed = False
         manual_excluded = False
+        manual_uncertain = False
+        manual_conflicts_with_exclusion = False
 
         if excluded_label is not None and included_label is not None:
             reason_codes.append(REASON_SCOPE_CONFLICT)
         elif excluded_label is not None:
             reason_codes.append(REASON_EXCLUDED)
         elif included_label is not None:
-            confirmed = True
-            reason_codes.append(REASON_CONFIRMED)
-        elif candidate.scope_type is PromotionScopeType.ALL_STORES:
-            if candidate.scope_complete is ScopeCompleteness.COMPLETE:
+            # An explicit inclusion label alone is not identity proof: the
+            # event and the store must still belong to the same verified brand.
+            if brand_match:
                 confirmed = True
                 reason_codes.append(REASON_CONFIRMED)
             else:
+                reason_codes.append(REASON_BRAND_MISMATCH)
+        elif candidate.scope_type is PromotionScopeType.ALL_STORES:
+            if candidate.scope_complete is ScopeCompleteness.COMPLETE and brand_match:
+                confirmed = True
+                reason_codes.append(REASON_CONFIRMED)
+            elif candidate.scope_complete is not ScopeCompleteness.COMPLETE:
                 reason_codes.append(REASON_SCOPE_INCOMPLETE)
+            else:
+                # A complete all-store scope without matching brand evidence
+                # is not an applicability fact; it stays defensive.
+                reason_codes.append(REASON_BRAND_UNVERIFIED)
         elif candidate.scope_type is PromotionScopeType.ALL_EXCEPT:
             if not candidate.excluded_store_labels:
                 reason_codes.append(REASON_EXCLUSION_UNITEMIZED)
             elif candidate.scope_complete is ScopeCompleteness.COMPLETE:
-                confirmed = True
-                reason_codes.append(REASON_CONFIRMED)
+                if brand_match:
+                    confirmed = True
+                    reason_codes.append(REASON_CONFIRMED)
+                else:
+                    reason_codes.append(REASON_BRAND_UNVERIFIED)
             else:
                 reason_codes.append(REASON_EXCLUSION_INCOMPLETE)
         elif candidate.scope_type is PromotionScopeType.SELECTED_STORES:
-            reason_codes.append(REASON_NOT_IN_SELECTED_SET)
+            if included_label is None:
+                reason_codes.append(REASON_NOT_IN_SELECTED_SET)
         elif candidate.scope_type is PromotionScopeType.REGIONAL:
             reason_codes.append(REASON_REGION_UNRESOLVED)
         else:
@@ -164,11 +190,20 @@ class StorePromotionMatcher:
                 else:
                     reason_codes.append(REASON_MANUAL_EXCLUSION)
             elif manual_decision.status is StoreApplicabilityStatus.UNCERTAIN:
+                # A human uncertainty checkpoint must not preserve a positive
+                # status that the official evidence had not established on
+                # its own.  Built-in block is released; only the manual
+                # record remains.
+                manual_uncertain = True
                 reason_codes.append(REASON_MANUAL_UNCERTAIN)
             elif manual_decision.status is StoreApplicabilityStatus.CONFIRMED:
                 if not revision_matches or store.identity_verified is not True:
                     reason_codes.append(REASON_MANUAL_EVIDENCE_MISSING)
+                elif not brand_match:
+                    reason_codes.append(REASON_BRAND_UNVERIFIED)
                 elif manual_decision.evidence_refs:
+                    if excluded_label is not None:
+                        manual_conflicts_with_exclusion = True
                     confirmed = True
                     reason_codes.append(REASON_MANUAL_CONFIRMED)
                 else:
@@ -179,9 +214,19 @@ class StorePromotionMatcher:
         if (
             not revision_matches
             or validation.status is not PromotionValidationStatus.VALIDATED
+            or not brand_match
+            or store.identity_verified is not True
         ):
             confirmed = False
-        if manual_excluded and (excluded_label is not None or confirmed):
+        # A manual UNCERTAIN checkpoint means the applicable store is still in
+        # review; it cannot leave an otherwise CONFIRMED scope untouched.
+        if manual_uncertain:
+            confirmed = False
+        if (
+            manual_excluded
+            and (excluded_label is not None or confirmed)
+            or manual_conflicts_with_exclusion
+        ):
             status = StoreApplicabilityStatus.UNCERTAIN
         elif excluded_label is not None or manual_excluded:
             status = StoreApplicabilityStatus.EXCLUDED

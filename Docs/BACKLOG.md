@@ -30,3 +30,5 @@
 참고(2026-12-02, LONG-RUN-05): `app/promotion/`의 콘텐츠 지참·추출기·검증기는 P3/P4 경계의 후속 구성요소로 단위·계약 테스트와 합성 통합 경로를 추가했다. 이번 작업에는 새 공급업체가 없으며 실제 모델·OCR 호출·영구화·마이그레이션을 포함하지 않는다. 추출기의 정상가·행사가/기간·증빙 신뢰성 판정은 `PromotionValidator`가 보유하고, 이 문서는 백로그 일정이나 공급자 선정을 재확정하지 않는다.
 
 참고(2026-12-02, LONG-RUN-06): `StorePromotionMatcher`와 `PublicationService`를 합성 데이터 검증과 함께 추가했다. 마지막 단계는 사용자 요청 없이 외부에 배포하지 않으며, 실제 매장 인벤토리에 새 캠페인을 생성하거나 `publication_records`/Alembic 스키마를 수정하지 않는다. 졸업/공개 데이터 모델의 물리 구현은 별도 승인·마이그레이션 결정이다.
+
+참고(2026-12-02, LONG-RUN-07): 추가형 Alembic 006·007과 `app/promotion/repository.py`·`queue.py`로 콘텐츠·추출·작업 큐·행사 revision·공개 기록을 영속화했고, 격리 실DB 왕복 후 개발 DB를 007로 다시 적용했다. 동시에 `/api/v1/promotions`에 read-only 개발 엔드포인트와 env 게이트를 추가했으나 이는 제품 공개 기본값이 아니며, OCR/LLM/외부 수집은 요청 경로에 없다. 007의 일부 테이블(`promotion_items`·`rules`·`scopes`·`store_rules`·`evidence`·`validation_results`)은 스키마만 존재하고 현재 쓰기 경로는 revision 요약·`store_promotions`·`publication_records`에 한정되며, 콘텐츠-행사 N:M 연결도 아직 물질화되지 않았다. 실제 매장에 합성 할인을 연결하지 않았다.
