@@ -81,16 +81,18 @@
 - **입력:** VALIDATED 행사 revision, scope, 브랜드·지점 identity evidence, 명시적 포함/제외, 수동 판정.
 - **출력:** CONFIRMED/UNCERTAIN/EXCLUDED, reason_codes, evidence_refs, conditions, requires_review.
 - **규칙:** 지점명 유사도만으로 확정 금지. 불완전한 제외 목록은 '제외 없음'이 아니다. 상충 증거는 검수. 쿠폰/시간/결제 조건은 지점 참여 여부와 분리. 전국 공통 행사에 모든 매장 행을 강제하지 않는다.
+- **구현 메모(2026-12-02):** `app/promotion/matching.py`의 `StorePromotionMatcher`는 후보·검증 revision이 일치하고 `VALIDATED`인 행사만 검토 대상으로 삼는다. 내부 store ID가 없거나 identity가 미검증이면 확정하지 않는다. 지점명 유사도가 아니라 명시적 포함/제외 라벨의 정규화 문자열 일치만 사용하며, `ALL_EXCEPT`의 불완전 목록은 `UNCERTAIN`으로 남긴다. 수동 판정은 근거가 있을 때만 양수 판정(확정)에 사용하고, 공식 판정과 충돌하면 검토 대기로 되돌린다. 이 엔진은 매장별 행을 복제하지 않는다.
 
 ## 9. PublicationService
 
 - **입력:** 검증된 행사 revision, 지점 판정, 매장 상태, 기간/시간 조건, 공개 권한/관리자 차단, 현재 시각.
 - **출력:** CONFIRMED_LIST/UNCERTAIN_LIST/UPCOMING_LIST/HIDDEN과 공개 전용 projection.
 - **규칙:** 검증+지점 확인만으로 현재 이용 가능 보장 금지. 종료·취소·폐업·긴급 차단 우선. 예정 및 적용 미확인은 별도 목록. 시간대·쿠폰 조건 표시. 최신성 초과 시 경고/제한. OCR/LLM 원시 내용과 관리자 메모 미노출. 공개 API 요청 중 OCR/LLM 금지.
+- **구현 메모(2026-12-02):** `app/promotion/publication.py`의 `PublicationService`는 한 후보 revision과 하나의 `StoreApplicabilityResult`를 입력받아 현재 시각 기준으로 하나의 버킷을 반환한다. HIDDEN 결정에는 검증 미완료, 명시적 제외, 폐업, 긴급 차단, 표시 권한의 부재·철회·만료, 종료 시각이 지난 행사가 우선한다. `UPCOMING_LIST`는 시작 전이며, `UNCERTAIN_LIST`는 적용 불확실·일방적 기간·재검증 필요를 담는다. `CONFIRMED_LIST`에서만 공개 projection을 만들고, OCR 원문·모델 응답·관리자 근거·검증 미해결 필드는 projection에 포함하지 않는다. 공개 요청 경로에서 실행하지 않는다.
 
 ## 10. 오류·멱등성 공통 규칙
 
-오류에는 event_id, job_id/run_id, module, error_code, severity, occurred_at, retryable, fingerprint, redacted_context 포함. **모든** 실패 발생 건 기록. 대시보드 집계와 알림은 별도. 재처리는 `(input_id, input_version, engine_version, schema_version, operation)` 등의 명시적 멱등성 키로 중복 차단. LLM 모델 교체 재분석은 새 실행 기록이나 같은 행사 중복 게시 금지.
+오류에는 event_id, job_id/run_id, module, error_code, severity, occurred_at, retryable, fingerprint, redacted_context 포함. **모든** 실패 발생 건 기록. 대시보드 집계와 알림은 별도. 재처리는 `(input_id, input_version, engine_version, schema_version, operation)` 등의 명시적 멱등성 키로 중복 차단. LLM 모델 교체 재분석은 새 실행 기록이나 같은 행사 중복 게시 금지. `app/promotion/contracts.py`의 `extraction_idempotency_key`는 여기에 콘텐츠 ID·해시·버전과 모델·추출기 버전을 더해 반복 실행 식별에 사용한다. 실제 DB 제약으로서의 중복 방지는 후속 영속화 범위다.
 
 ## 11. 불변식 / 계약 테스트
 

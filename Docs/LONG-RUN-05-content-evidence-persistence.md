@@ -5,6 +5,9 @@ created or applied for this document. The design is reviewed only against the
 logical schema in `Docs/DATA_MODEL.md`; implementation requires separate approval
 under `AGENTS.md` §3.
 
+For the publication and release-record extension, see
+`Docs/LONG-RUN-06-publication-persistence.md` (design only, not applied).
+
 ## 1. Scope
 
 The first extraction implementation (`app/promotion/content.py` and

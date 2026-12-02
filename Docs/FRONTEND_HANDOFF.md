@@ -113,11 +113,65 @@ work, e.g.:
 An empty result is valid, not an error. A temporary fixture must not be reported
 to users as production data.
 
+## Planned Discount Publication (not implemented)
+
+`LONG-RUN-06` added a server-side publication decision, but **no discount
+endpoint is exposed in this workspace**. The existing `/api/v1/stores` contract
+remains unchanged. The following is a synthetic projection for frontend design
+and a candidate future API response; it is not a production claim that a store
+is currently discounted.
+
+`PublicDiscountProjection` contains the fields below. A future endpoint would
+likely wrap them in a response family separate from `/api/v1/stores`:
+
+```json
+{
+  "store_id": "0c9a8a6e-9b40-4d9e-9a96-3d2e6f8f9d71",
+  "store_name": "Synthetic Store",
+  "category": "카페",
+  "latitude": 37.3852,
+  "longitude": 127.1233,
+  "promotion_id": "a2ee6b9a-1f51-4e4b-8f88-2f2a7f3c7139",
+  "title": "Latte offer",
+  "items": [
+    {
+      "name": "Latte",
+      "benefit_kind": "DISCOUNT",
+      "list_price_krw": 5000,
+      "sale_price_krw": 4000,
+      "purchase_quantity": null,
+      "free_quantity": null
+    }
+  ],
+  "list_price_krw": 5000,
+  "sale_price_krw": 4000,
+  "discount_percent": 20,
+  "discount_amount_krw": 1000,
+  "start_at": "2026-12-01T00:00:00+09:00",
+  "end_at": "2026-12-31T23:59:59+09:00",
+  "period_status": "ACTIVE",
+  "conditions": ["멤버십 회원"],
+  "time_windows": ["평일 11:00–18:00"],
+  "applicability": "CONFIRMED",
+  "source_url": "https://example.com/synthetic-offer",
+  "verified_at": "2026-12-02T03:00:00+09:00"
+}
+```
+
+Forward-compatible rules:
+
+- `list_price_krw` is omitted when no ordinary price is verified.
+- Common prices and discount fields appear only when every line shares the same price pair; otherwise the line fields remain authoritative and the common fields are `null`.
+- `time_windows` and `conditions` describe applicability; they do not imply that the store is open at the current moment.
+- `applicability` is `CONFIRMED`, `UNCERTAIN`, or `EXCLUDED`.
+- Internal OCR fragments, model/version metadata, `unresolved_fields`, `issues`, and reviewer notes are never included.
+- The example dates and all identifiers are synthetic. The API endpoint does not yet exist; do not render this fixture as live data.
+
 ## Current Gaps / Not Included
 
 - No cursor pagination; use `limit` and the current bounded response.
 - No category taxonomy endpoint; `category` is caller-supplied text.
-- No promotion/coupon/attack-price fields and no future price representation.
+- No promotion/coupon/price fields in the current store endpoint; the planned publication projection above is separate and not yet exposed.
 - No write endpoint: this API is read-only.
 - No OCR/LLM/text extraction in this path.
 - Frontend-side fixtures, route registration, and visual design remain outside the
