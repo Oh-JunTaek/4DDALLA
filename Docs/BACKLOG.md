@@ -31,4 +31,6 @@
 
 참고(2026-12-02, LONG-RUN-06): `StorePromotionMatcher`와 `PublicationService`를 합성 데이터 검증과 함께 추가했다. 마지막 단계는 사용자 요청 없이 외부에 배포하지 않으며, 실제 매장 인벤토리에 새 캠페인을 생성하거나 `publication_records`/Alembic 스키마를 수정하지 않는다. 졸업/공개 데이터 모델의 물리 구현은 별도 승인·마이그레이션 결정이다.
 
+참고(2026-12-02, LONG-RUN-08 PART A-D): 공개 판정의 권위 상태 재검사·원자적 발행(rev 008), 공식 출처의 등록/검수 경계, allow-list 기반 HTTP transport, 그리고 기존 JobQueue를 사용하는 단일 실행 워커 어댑터를 추가했다. 이는 실제 공식 사이트 자동수집이나 OCR/LLM/공급자 연동을 의미하지 않으며, 테스트는 loopback 서버와 합성 콘텐츠만 사용했다. 잔여 PART E/F와 실사용 승인은 별도 결정 사항이다.
+
 참고(2026-12-02, LONG-RUN-07): 추가형 Alembic 006·007과 `app/promotion/repository.py`·`queue.py`로 콘텐츠·추출·작업 큐·행사 revision·공개 기록을 영속화했고, 격리 실DB 왕복 후 개발 DB를 007로 다시 적용했다. 동시에 `/api/v1/promotions`에 read-only 개발 엔드포인트와 env 게이트를 추가했으나 이는 제품 공개 기본값이 아니며, OCR/LLM/외부 수집은 요청 경로에 없다. 007의 일부 테이블(`promotion_items`·`rules`·`scopes`·`store_rules`·`evidence`·`validation_results`)은 스키마만 존재하고 현재 쓰기 경로는 revision 요약·`store_promotions`·`publication_records`에 한정되며, 콘텐츠-행사 N:M 연결도 아직 물질화되지 않았다. 실제 매장에 합성 할인을 연결하지 않았다.

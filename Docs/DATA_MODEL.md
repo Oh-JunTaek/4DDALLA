@@ -1,7 +1,7 @@
 # 4 DDALLA — Data Model
 
 - Version: 1.0.0
-- Status: LOGICAL_SCHEMA_BASELINED; 물리 스키마는 Alembic 001~007까지 존재하며, 006/007은 2026-12-02 추가형·격리 검증 후 개발 DB에 적용됐다
+- Status: LOGICAL_SCHEMA_BASELINED; 물리 스키마는 Alembic 001~008까지 존재하며, 006/007/008은 2026-12-02 추가형·격리 검증 후 개발 DB에 적용됐다
 - Last updated: 2026-12-02
 
 ## 1. 무결성 원칙
@@ -43,6 +43,7 @@
 - `source_contents`: source_id, external_content_id(nullable), canonical_url.
 - `content_versions`: source_content_id, version_number, content_hash, asset_hash, 관측 시각.
 - `source_checkpoints`: 마지막 정상 목록/상세 감시 상태(ETag/수정일 등).
+- `content_access_events`: 특정 content version에 대한 purpose별 grant/revocation과 결정 시각.
 - `content_observations`: NEW/UPDATED/MISSING_FROM_LIST 등의 관측 이벤트.
 
 ### 행사·판정·발행
