@@ -8,6 +8,7 @@ policy states — not claims about any real provider.
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import datetime
 from uuid import UUID
 
@@ -29,10 +30,12 @@ from app.discovery import (
     SourceSearchPage,
     SourceSearchRequest,
     SyntheticSourceSearchProvider,
+    build_source_discovery_input,
     candidate_requires_review,
     url_safety_issue,
 )
 from app.discovery.providers import ProviderExecutionError
+from app.storage.read import StoreView
 
 _STORE_ID = UUID("11111111-1111-4111-8111-111111111111")
 _BRAND_ID = UUID("22222222-2222-4222-8222-222222222222")
@@ -396,3 +399,34 @@ def test_no_providers_rejected() -> None:
 def test_hit_contract_validation() -> None:
     with pytest.raises(ValidationError):
         SourceSearchHit(url="")
+
+
+def test_build_source_discovery_input_keeps_terms_authorized_only() -> None:
+    view = StoreView(
+        store_id=_STORE_ID,
+        display_name="Origin Cafe",
+        address="경기도 성남시 분당구",
+        category="카페",
+        latitude=37.5,
+        longitude=127.1,
+        distance_m=100.0,
+        provider_stated_period="202609",
+        dataset_identifier="15012005",
+        branch_name="서현점",
+        policy_id=None,
+        source=None,
+        batch_id="b",
+        collected_at=None,
+        provider_refs=(),
+    )
+    discovered = build_source_discovery_input(view)
+    assert discovered is not None
+    assert discovered.authorized_terms == ("Origin Cafe", "서현점")
+    assert discovered.store_name == "Origin Cafe"
+    assert discovered.branch_name == "서현점"
+    assert discovered.address == "경기도 성남시 분당구"
+    assert discovered.search_budget == 1
+    assert discovered.store_id == _STORE_ID
+
+    unnamed = replace(view, display_name=None, branch_name=None)
+    assert build_source_discovery_input(unnamed) is None

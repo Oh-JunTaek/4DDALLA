@@ -276,7 +276,7 @@ def _manual_observation(
     address: str | None = "경기 성남시 분당구",
     branch_name: str | None = "서현점",
     period: str | None = "202503",
-) -> models.PlaceObservation:
+) -> tuple[models.Store, models.ProviderPlaceRef, models.PlaceObservation]:
     """표시 정책을 핀한 관측을 직접 심는다(정책 1행 제약 때문에 저장 경로를
     통과한 관측은 같은 정책에서 SERVICE_DISPLAY를 함께 가질 수 없다)."""
     store = models.Store()
@@ -307,7 +307,7 @@ def _manual_observation(
     )
     session.add(observation)
     session.flush()
-    return observation
+    return store, ref, observation
 
 
 def _candidate(
@@ -353,6 +353,7 @@ class TestLiveStoreStorage:
         session = Session(engine)
         try:
             provider, _ = _seed(session, storage=True)
+            before = _counts(session)
             for data_use, reason in (
                 (DataUseRights.DISPLAY_ONLY, SKIP_CANDIDATE_DISPLAY_ONLY),
                 (DataUseRights.UNKNOWN, SKIP_CANDIDATE_UNCONFIRMED),
@@ -378,7 +379,7 @@ class TestLiveStoreStorage:
                 )
                 assert report.skipped == 1
                 assert report.outcomes[0].skip_reason == reason
-            assert _counts(session) == (0, 0, 0)
+            assert _counts(session) == before
         finally:
             session.rollback()
             session.close()
@@ -390,6 +391,7 @@ class TestLiveStoreStorage:
         session = Session(engine)
         try:
             store = StoreStorage(session)
+            before = _counts(session)
             missing = store.store(
                 StoreDiscoveryResult(
                     region_id="live-test",
@@ -425,7 +427,7 @@ class TestLiveStoreStorage:
                 commit=False,
             )
             assert report.outcomes[0].skip_reason == SKIP_PROVIDER_INACTIVE
-            assert _counts(session) == (0, 0, 0)
+            assert _counts(session) == before
         finally:
             session.rollback()
             session.close()
@@ -464,6 +466,7 @@ class TestLiveStoreStorage:
             session = Session(engine)
             try:
                 provider, _ = _seed(session, **policy_kwargs)
+                before = _counts(session)
                 report = StoreStorage(session).store(
                     StoreDiscoveryResult(
                         region_id="live-test",
@@ -485,7 +488,7 @@ class TestLiveStoreStorage:
                 )
                 assert report.skipped == 1, label
                 assert report.outcomes[0].skip_reason == expected, label
-                assert _counts(session) == (0, 0, 0), label
+                assert _counts(session) == before, label
             finally:
                 session.rollback()
                 session.close()
@@ -497,6 +500,7 @@ class TestLiveStoreStorage:
         session = Session(engine)
         try:
             provider, _ = _seed(session, storage=True)
+            before = _counts(session)
             v2 = models.DataSourcePolicy(
                 provider_id=provider.id,
                 dataset_identifier=None,
@@ -527,7 +531,7 @@ class TestLiveStoreStorage:
                 commit=False,
             )
             assert report.outcomes[0].skip_reason == SKIP_POLICY_AMBIGUOUS
-            assert _counts(session) == (0, 0, 0)
+            assert _counts(session) == before
         finally:
             session.rollback()
             session.close()
@@ -559,6 +563,7 @@ class TestLiveStoreStorage:
                 )
             )
             session.flush()
+            before = _counts(session)
             report = StoreStorage(session).store(
                 StoreDiscoveryResult(
                     region_id="live-test",
@@ -576,7 +581,7 @@ class TestLiveStoreStorage:
             assert report.skipped == 1
             # 만료된 구버전이 아니라 현재 적용 버전의 금지가 근거.
             assert report.outcomes[0].skip_reason == SKIP_POLICY_DENIED
-            assert _counts(session) == (0, 0, 0)
+            assert _counts(session) == before
         finally:
             session.rollback()
             session.close()
@@ -600,6 +605,7 @@ class TestLiveStoreStorage:
                 )
 
             store = StoreStorage(session)
+            before = _counts(session)
             first = store.store(
                 make_result(),
                 batch_id="b1",
@@ -624,7 +630,7 @@ class TestLiveStoreStorage:
             assert (first.created, first.unchanged, first.updated) == (1, 0, 0)
             assert (second.created, second.unchanged, second.updated) == (0, 1, 0)
             assert (third.created, third.unchanged, third.updated) == (0, 0, 1)
-            assert _counts(session) == (1, 1, 2)
+            assert tuple(a - b for a, b in zip(_counts(session), before)) == (1, 1, 2)
         finally:
             session.rollback()
             session.close()
@@ -636,6 +642,7 @@ class TestLiveStoreStorage:
         session = Session(engine)
         try:
             provider, _ = _seed(session, storage=True)
+            before = _counts(session)
             report = StoreStorage(session).store(
                 StoreDiscoveryResult(
                     region_id="live-test",
@@ -656,7 +663,13 @@ class TestLiveStoreStorage:
                 commit=False,
             )
             assert report.created == 2
-            assert _counts(session) == (2, 2, 2)
+            assert tuple(
+                count - base for count, base in zip(_counts(session), before)
+            ) == (
+                2,
+                2,
+                2,
+            )
         finally:
             session.rollback()
             session.close()
@@ -670,6 +683,7 @@ class TestLiveStoreStorage:
         session = Session(engine)
         try:
             provider, _ = _seed(session, storage=True)
+            before = _counts(session)
             original = StoreStorage._store_candidate
 
             def flaky(
@@ -701,7 +715,13 @@ class TestLiveStoreStorage:
             assert report.created == 1
             assert report.skipped == 1
             assert report.outcomes[1].error_code == ERROR_PERSIST
-            assert _counts(session) == (1, 1, 1)
+            assert tuple(
+                count - base for count, base in zip(_counts(session), before)
+            ) == (
+                1,
+                1,
+                1,
+            )
         finally:
             session.rollback()
             session.close()
@@ -751,7 +771,14 @@ class TestLiveStoreStorage:
                 commit=False,
             )
             assert report.created == 1
-            observation = session.scalars(select(models.PlaceObservation)).one()
+            observation = session.scalars(
+                select(models.PlaceObservation)
+                .join(
+                    models.ProviderPlaceRef,
+                    models.PlaceObservation.ref_id == models.ProviderPlaceRef.id,
+                )
+                .where(models.ProviderPlaceRef.external_id == "ext-detail")
+            ).one()
             assert observation.branch_name == "서현점"
             assert observation.address == "경기 성남시 분당구"
             assert observation.jibun_address == "123-4"
@@ -1027,9 +1054,7 @@ class TestLiveStoreStorage:
         session = Session(engine)
         try:
             provider, policy = _display_policy(session)
-            _manual_observation(session, provider, policy)
-            store = session.scalar(select(models.Store))
-            ref = session.scalar(select(models.ProviderPlaceRef))
+            store, ref, _observation = _manual_observation(session, provider, policy)
             session.add_all(
                 [
                     models.PlaceObservation(

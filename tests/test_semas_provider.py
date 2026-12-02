@@ -162,12 +162,13 @@ class TestParsing:
                 "totalCount": 3,
             },
         }
-        # 1 of 3 raw rows returned on a 10-row request: short page, no next page.
-        page = SemasPlaceProvider(transport=_ok(payload)).search(_request())
-        assert len(page.places) == 1
-        assert page.places[0].external_id == "BIZ-1"
-        assert page.places[0].provider_stated_period == "202609"
-        assert page.next_page_token is None
+        # 1 of 3 rows for a 10-row page is a totalCount mismatch; it must not be
+        # silently treated as the final page.
+        provider = SemasPlaceProvider(transport=_ok(payload))
+        with pytest.raises(ProviderExecutionError) as excinfo:
+            provider.search(_request())
+        assert excinfo.value.error_code == "response.page_count_mismatch"
+        assert excinfo.value.retryable is False
 
     def test_empty_optional_strings_are_unconfirmed(self) -> None:
         transport = _ok(
@@ -190,8 +191,17 @@ class TestParsing:
         plain = SemasPlaceProvider(transport=transport)
         assert plain.search(_request()).places[0].category is None
 
+    def test_category_mapping_falls_back_to_larger_official_code(self) -> None:
+        transport = _ok(_payload([_record(indsLclsCd="I2")]))
+        provider = SemasPlaceProvider(
+            transport=transport,
+            category_mapping={"I2": "음식점", "I21201": "카페"},
+        )
+        page = provider.search(_request())
+        assert page.places[0].category == "음식점"
+
     def test_request_shape_center_radius_and_page(self) -> None:
-        transport = _ok(_payload([_record()], total_count=2500))
+        transport = _ok(_payload([_record()], total_count=1001))
         provider = SemasPlaceProvider(transport=transport)
         provider.search(_request_with_token("2"))
         url, params, timeout = transport.calls[0]
@@ -222,13 +232,17 @@ class TestParsing:
         assert (
             SemasPlaceProvider(transport=full).search(_request()).next_page_token == "2"
         )
-        # 짧은 페이지는 totalCount가 커도 마지막 페이지로 본다(의미 실측 전 —
-        # 불일치 추정 보정 없음)
+        # 짧은 페이지는 totalCount와 일치할 때만 정상 완료다. 여기서 1건의 행과
+        # 함께 totalCount 1500은 마지막 페이지가 아니므로 구조 오류로 거부한다.
         short = _ok(_payload([_record()], total_count=1500))
-        assert (
-            SemasPlaceProvider(transport=short).search(_request()).next_page_token
-            is None
-        )
+        with pytest.raises(ProviderExecutionError) as excinfo:
+            SemasPlaceProvider(transport=short).search(_request())
+        assert excinfo.value.error_code == "response.page_count_mismatch"
+        # 마지막 페이지의 짧은 결과(totalCount와 정확히 일치)는 정상이다.
+        last = _ok(_payload([_record()], total_count=1, num_of_rows=1000))
+        last_page = SemasPlaceProvider(transport=last).search(_request())
+        assert len(last_page.places) == 1
+        assert last_page.next_page_token is None
         # totalCount 부재: 가득 찬 페이지면 더 있을 수 있음, 짧으면 끝
         unknown = _ok(_payload([_record()]))
         assert (
@@ -245,10 +259,11 @@ class TestParsing:
 
     def test_page_two_within_total_is_accepted(self) -> None:
         payload = _ok(
-            _payload([_record()], page_no=2, num_of_rows=1000, total_count=1500)
+            _payload([_record()], page_no=2, num_of_rows=1000, total_count=1001)
         )
         page = SemasPlaceProvider(transport=payload).search(_request_with_token("2"))
         assert page.places[0].external_id == "BIZ-1"
+        assert page.next_page_token is None
 
 
 class TestSchemaErrors:
@@ -388,14 +403,15 @@ class TestSchemaErrors:
             provider.search(_request_with_token("2"))
         assert excinfo.value.error_code == "response_schema_invalid"
 
-    def test_total_count_zero_with_records_is_tolerated_without_guess(self) -> None:
-        # 불일치 추정 보정은 하지 않는다: 파싱은 되되 다음 페이지 추측 없음.
+    def test_total_count_zero_with_records_is_rejected(self) -> None:
+        # totalCount=0인데 행이 있으면 페이지 계약이 깨진 것이다. 상처럼 보이는
+        # 값을 채택하거나 다음 페이지를 추정하지 않는다.
         provider = SemasPlaceProvider(
             transport=_ok(_payload([_record()], total_count=0))
         )
-        page = provider.search(_request())
-        assert page.places[0].external_id == "BIZ-1"
-        assert page.next_page_token is None
+        with pytest.raises(ProviderExecutionError) as excinfo:
+            provider.search(_request())
+        assert excinfo.value.error_code == "response.page_count_mismatch"
 
     @pytest.mark.parametrize("token", ["abc", "0", "-1", "1.5"])
     def test_invalid_page_token(self, token: str) -> None:

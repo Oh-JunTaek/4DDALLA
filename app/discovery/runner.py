@@ -23,12 +23,12 @@ from __future__ import annotations
 
 import argparse
 import sys
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any, Protocol
 
-from app.contracts.enums import ExecutionStatus, ObservationSource
+from app.contracts.enums import DataUseRights, ExecutionStatus, ObservationSource
 from app.discovery.contracts import (
     StoreDiscoveryInput,
     StoreDiscoveryResult,
@@ -39,6 +39,15 @@ __all__ = ["Pipeline", "PipelineReport", "StageOutcome", "build_arg_parser", "ma
 
 NO_CALLS = "no.external.calls"
 NO_STORE = "no.storage.write"
+
+# Official category codes -> product-facing labels. Source values remain in
+# ``category_large`` / ``category_mid`` / ``category_small``; this mapping is
+# presentation only and is never used to invent a provider category.
+SEMAS_CATEGORY_MAPPING: Mapping[str, str] = {
+    "I2": "음식점",
+    "I21201": "카페",
+    "I20501": "베이커리",
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -291,7 +300,7 @@ class Pipeline:
         }
         if persisted == 0 and skipped:
             return StageOutcome("3.store", "blocked", counts, "store.blocked")
-        if skipped and skipped >= len(result.candidates):
+        if skipped:
             return StageOutcome("3.store", "partial", counts, "store.partially_blocked")
         return StageOutcome("3.store", "ok", counts)
 
@@ -300,27 +309,33 @@ def _build_provider_registry(
     provider_ids: Sequence[str],
     *,
     budget: object | None = None,
+    rights: Mapping[str, DataUseRights] | None = None,
 ) -> dict[str, PlaceSearchProvider]:
     """요청된 공급자만 명시적으로 등록한다(조용한 대체 없음).
 
     알 수 없는 공급자 id는 여기서 대체하지 않고 ``1.providers`` 단계가
-    ``registry.provider_missing``으로 보고한다. ``semas``는 실제 호출 경로이며
-    호출 예산이 없으면 어댑터 내부 규칙에서 거부된다(예산 없는 실호출 금지).
+    ``registry.provider_missing``으로 보고한다. ``semas``의 ``data_use``는
+    고정 ``STORE_ALLOWED``가 아니며, 호출자가 등록된 정책에서 계산한 값만
+    사용한다. 값을 계산하지 못한 경우 공급자는 기본 ``UNKNOWN``을 유지하고
+    검색 전에 엔진의 권리 게이트에서 차단된다.
     """
     registry: dict[str, PlaceSearchProvider] = {}
+    granted = dict(rights or {})
     for provider_id in provider_ids:
         if provider_id == "synthetic":
             from app.discovery.providers import SyntheticPlaceProvider
 
             registry[provider_id] = SyntheticPlaceProvider()
         elif provider_id == "semas":
-            from app.contracts.enums import DataUseRights
             from app.discovery.semas_provider import SemasPlaceProvider
 
-            registry[provider_id] = SemasPlaceProvider(
-                budget=budget,  # type: ignore[arg-type]
-                data_use=DataUseRights.STORE_ALLOWED,
-            )
+            kwargs: dict[str, Any] = {
+                "budget": budget,
+                "category_mapping": SEMAS_CATEGORY_MAPPING,
+            }
+            if provider_id in granted:
+                kwargs["data_use"] = granted[provider_id]
+            registry[provider_id] = SemasPlaceProvider(**kwargs)  # type: ignore[arg-type]
     return registry
 
 
@@ -419,9 +434,42 @@ def main(argv: Sequence[str] | None = None) -> int:
         store_engine = None
     else:
         store_sink = None
+
+    wants_semas = "semas" in (args.provider or ["synthetic"])
+    if real and wants_semas:
+        if not store:
+            print(
+                "real-call: semas provider requires --store for the rights policy gate",
+                file=sys.stderr,
+            )
+            return 2
+        if not args.budget_ledger:
+            print(
+                "real-call: semas provider requires --budget-ledger (permanent accounting)",
+                file=sys.stderr,
+            )
+            return 2
+        if args.budget > 100:
+            print(
+                "real-call: cumulative provider budget must not exceed 100",
+                file=sys.stderr,
+            )
+            return 2
+    provider_rights: dict[str, DataUseRights] = {}
+    if wants_semas and real and store:
+        from app.discovery.semas_provider import DATASET_ID
+        from app.storage.policy import resolve_provider_rights
+
+        provider_rights["semas"] = resolve_provider_rights(
+            store_session,
+            provider_code="semas",
+            dataset_identifier=DATASET_ID,
+            at=datetime.now(UTC),
+        )
     providers = _build_provider_registry(
         args.provider or ["synthetic"],
         budget=budget,
+        rights=provider_rights,
     )
     report = Pipeline(providers=providers, store_sink=store_sink, page_budget=10).run(
         discovery,

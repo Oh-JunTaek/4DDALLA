@@ -66,6 +66,7 @@ from .source_discovery import (
     candidate_requires_review,
     url_safety_issue,
 )
+from .source_link import build_source_discovery_input
 
 __all__ = [
     "BUDGET_EXHAUSTED",
@@ -114,6 +115,7 @@ __all__ = [
     "StoreDiscoveryResult",
     "SyntheticPlaceProvider",
     "SyntheticSourceSearchProvider",
+    "build_source_discovery_input",
     "candidate_requires_review",
     "haversine_meters",
     "url_safety_issue",

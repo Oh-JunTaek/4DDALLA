@@ -20,9 +20,26 @@ import os
 import tempfile
 import threading
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
-__all__ = ["BUDGET_EXHAUSTED", "BUDGET_NOT_CONFIGURED", "POC_BUDGET_PARAMS", "HttpBudget"]
+try:  # POSIX advisory lock; Windows fallback below.
+    import fcntl as _fcntl
+except ImportError:  # pragma: no cover - exercised on Windows test hosts
+    _fcntl = None
+
+try:  # Windows advisory lock; POSIX uses the flock above.
+    import msvcrt as _msvcrt
+except ImportError:  # pragma: no cover - exercised on POSIX test hosts
+    _msvcrt = None
+
+__all__ = [
+    "BUDGET_EXHAUSTED",
+    "BUDGET_NOT_CONFIGURED",
+    "POC_BUDGET_PARAMS",
+    "HttpBudget",
+]
 
 # 구조적 오류 코드(비밀정보 없음)
 BUDGET_EXHAUSTED = "budget.exhausted"
@@ -78,22 +95,30 @@ class HttpBudget:
         self._sleeper = sleeper
         self._lock = threading.Lock()
         self._ledger_path = None if ledger_path is None else Path(ledger_path)
+        self._ledger_existed = False
         self._used = initial_used
         self._active = 0
         self._window_started = clock()
         self._window_used = 0
         if self._ledger_path is not None:
+            self._ledger_existed = self._ledger_path.exists()
             self._used = self._load_used(self._used)
         if self._used > self.total:
             raise ValueError("persisted call usage exceeds total_calls")
 
     def _load_used(self, fallback: int) -> int:
+        if self._ledger_path is None:
+            return fallback
+        if not self._ledger_path.exists():
+            if self._ledger_existed:
+                raise ValueError("budget ledger disappeared")
+            return fallback
         try:
             payload = json.loads(self._ledger_path.read_text(encoding="utf-8"))
-        except FileNotFoundError:
-            return fallback
         except (OSError, UnicodeError, json.JSONDecodeError) as exc:
-            raise ValueError(f"budget state file is unreadable: {self._ledger_path}") from exc
+            raise ValueError(
+                f"budget state file is unreadable: {self._ledger_path}"
+            ) from exc
         value = payload.get("used")
         if isinstance(value, bool) or not isinstance(value, int) or value < 0:
             raise ValueError("budget state used must be a non-negative integer")
@@ -128,6 +153,7 @@ class HttpBudget:
                 handle.flush()
                 os.fsync(handle.fileno())
             os.replace(temp_name, self._ledger_path)
+            self._ledger_existed = True
         except Exception:
             try:
                 os.unlink(temp_name)
@@ -135,9 +161,47 @@ class HttpBudget:
                 pass
             raise
 
+    @contextmanager
+    def _write_lock(self) -> Iterator[None]:
+        """Serialize ledger-widening operations across threads and processes.
+
+        The JSON file itself is replaced atomically, but an atomic replace alone
+        does not prevent two processes loading the same ``used`` value and each
+        persisting the same ``used + 1``. This process-local lock protects
+        callers within one interpreter; the sidecar lock file protects separate
+        runners sharing the same ledger (for example, an accidental repeat of
+        the same command).
+        """
+        if self._ledger_path is None:
+            yield
+            return
+        lock_path = self._ledger_path.with_name(self._ledger_path.name + ".lock")
+        fd = os.open(str(lock_path), os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            if _fcntl is not None:
+                _fcntl.flock(fd, _fcntl.LOCK_EX)
+            elif _msvcrt is not None:
+                if os.fstat(fd).st_size == 0:
+                    os.write(fd, b"\\0")
+                os.lseek(fd, 0, os.SEEK_SET)
+                _msvcrt.locking(fd, _msvcrt.LK_LOCK, 1)
+            else:  # pragma: no cover - exotic Python builds
+                raise RuntimeError("no cross-process file lock available")
+            yield
+        finally:
+            try:
+                if _fcntl is not None:
+                    _fcntl.flock(fd, _fcntl.LOCK_UN)
+                elif _msvcrt is not None:
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    _msvcrt.locking(fd, _msvcrt.LK_UNLCK, 1)
+            finally:
+                os.close(fd)
+
     def reserve(self) -> bool:
         """예산 내 예약 시도(성공 시 1단위 소비). 실패 시 실제 호출 금지."""
-        with self._lock:
+        with self._lock, self._write_lock():
+            self._reconcile_with_ledger()
             if self._used >= self.total:
                 return False
             if self._active >= self.max_concurrent:
@@ -160,8 +224,29 @@ class HttpBudget:
             self._used += 1
             self._active += 1
             self._window_used += 1
-            self._persist()
+            try:
+                self._persist()
+            except Exception:
+                self._used -= 1
+                self._active -= 1
+                self._window_used -= 1
+                raise
             return True
+
+    def _reconcile_with_ledger(self) -> None:
+        """Adopt externally recorded usage; refuse a lossy ledger replacement.
+
+        A second process may have advanced the durable counter after this
+        instance loaded it. Taking the greater value keeps both increments;
+        lowering an in-memory counter because an older file appeared would reset
+        the quota and is therefore rejected instead of guessed around.
+        """
+        if self._ledger_path is None:
+            return
+        persisted = self._load_used(self._used)
+        if persisted < self._used:
+            raise ValueError("budget ledger usage decreased")
+        self._used = persisted
 
     def release(self) -> None:
         """동시성 회계만 반납(사용량은 소비로 남는다)."""

@@ -45,6 +45,52 @@ class _RecordingSink:
         )
 
 
+class _PartialSink:
+    def store(self, result, *, batch_id, collected_at, source=None, commit=True):  # type: ignore[no-untyped-def]
+        return SimpleNamespace(
+            created=1, updated=0, unchanged=0, skipped=2, persisted=1
+        )
+
+
+class _BlockedSink:
+    def store(self, result, *, batch_id, collected_at, source=None, commit=True):  # type: ignore[no-untyped-def]
+        return SimpleNamespace(created=0, updated=0, unchanged=0, skipped=2)
+
+
+def test_store_stage_distinguishes_partial_and_complete_blockage() -> None:
+    partial = Pipeline(
+        providers={"synthetic": SyntheticPlaceProvider()},
+        store_sink=_PartialSink(),
+    )
+    report = partial.run(
+        _input(),
+        batch_id="b-partial",
+        collected_at=_NOW,
+        real_calls=True,
+        store=True,
+        budget=10,
+    )
+    stages = {outcome.stage: outcome for outcome in report.stages}
+    assert stages["3.store"].status == "partial"
+    assert stages["3.store"].error_code == "store.partially_blocked"
+
+    blocked = Pipeline(
+        providers={"synthetic": SyntheticPlaceProvider()},
+        store_sink=_BlockedSink(),
+    )
+    report = blocked.run(
+        _input(),
+        batch_id="b-blocked",
+        collected_at=_NOW,
+        real_calls=True,
+        store=True,
+        budget=10,
+    )
+    stages = {outcome.stage: outcome for outcome in report.stages}
+    assert stages["3.store"].status == "blocked"
+    assert stages["3.store"].error_code == "store.blocked"
+
+
 def test_dry_run_is_default_and_makes_no_calls_or_stores() -> None:
     sink = _RecordingSink()
     pipeline = Pipeline(
@@ -84,6 +130,15 @@ def test_provider_registry_registers_explicit_ids() -> None:
     registry = _build_provider_registry(["synthetic", "semas"], budget=None)
     assert set(registry) == {"synthetic", "semas"}
     assert registry["semas"].provider_id == "semas"
+    assert registry["semas"].data_use == DataUseRights.UNKNOWN
+
+
+def test_provider_registry_uses_explicit_rights() -> None:
+    registry = _build_provider_registry(
+        ["semas"],
+        budget=None,
+        rights={"semas": DataUseRights.STORE_ALLOWED},
+    )
     assert registry["semas"].data_use == DataUseRights.STORE_ALLOWED
 
 

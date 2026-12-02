@@ -530,16 +530,20 @@ class SemasPlaceProvider:
         for index, item in enumerate(raw_items):
             try:
                 record = _record_from_payload(item, index)
-                category = (
-                    record.category_small
-                    or record.category_mid
-                    or record.category_large
-                )
+                category = None
+                for code in (
+                    record.category_small,
+                    record.category_mid,
+                    record.category_large,
+                ):
+                    if code and code in self._category_mapping:
+                        category = self._category_mapping[code]
+                        break
                 place = ProviderPlace(
                     provider_id=self.provider_id,
                     external_id=record.bizes_id,
                     display_name=record.name,
-                    category=self._category_mapping.get(category) if category else None,
+                    category=category,
                     dataset_identifier=self.dataset_identifier,
                     branch_name=record.branch_name,
                     road_address=record.road_address,
@@ -560,20 +564,24 @@ class SemasPlaceProvider:
                 raise self._schema_error() from exc
             records.append(place)
         if total_count is not None:
-            if len(records) > num_used:
+            if total_count < 0 or len(records) > num_used:
                 raise self._schema_error()
-            if page_no > 1 and (page_no - 1) * num_used > total_count:
+            if page_no > 1 and (page_no - 1) * num_used >= total_count:
                 raise self._schema_error()
-            if len(records) < num_used:
-                # 짧은 페이지는 마지막 페이지로 본다(totalCount 의미 실측 전 —
-                # 불일치 추정 보정 없음)
-                next_page = None
-            else:
-                next_page = (
-                    str(page_no + 1) if page_no * num_used < total_count else None
+            expected_rows = min(
+                num_used,
+                max(0, total_count - (page_no - 1) * num_used),
+            )
+            if len(records) != expected_rows:
+                raise ProviderExecutionError(
+                    "page item count does not match totalCount",
+                    provider_id=self.provider_id,
+                    error_code="response.page_count_mismatch",
+                    retryable=False,
                 )
+            next_page = str(page_no + 1) if page_no * num_used < total_count else None
         elif len(records) >= num_used:
-            # totalCount unknown: a full page implies more may follow
+            # totalCount absent: a full page implies more may follow
             next_page = str(page_no + 1)
         else:
             next_page = None

@@ -30,7 +30,7 @@ from uuid import UUID
 from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 
-from app.contracts.enums import PolicyPurpose
+from app.contracts.enums import DataUseRights, PolicyPurpose
 from app.db import models
 
 __all__ = [
@@ -44,6 +44,7 @@ __all__ = [
     "ApplicablePolicy",
     "load_applicable_policies",
     "resolve_policy",
+    "resolve_provider_rights",
     "resolve_purpose",
 ]
 
@@ -158,6 +159,44 @@ def resolve_purpose(
     if purposes.get(purpose.value) is True:
         return policies[0].policy_id, None
     return None, SKIP_POLICY_DENIED
+
+
+def resolve_provider_rights(
+    session: Session,
+    *,
+    provider_code: str,
+    dataset_identifier: str | None,
+    at: datetime,
+) -> DataUseRights:
+    """Resolve a provider-level storage declaration from the registered policy.
+
+    The provider layer must not invent a right. This helper asks the same
+    authoritative gate as ``StoreStorage`` whether a single ACTIVE provider with
+    exactly one applicable STORAGE permission exists at ``at``. The returned
+    value is only a candidate declaration; the storage service rechecks the
+    policy and the candidate's own gate before persisting anything.
+    """
+    rows = session.execute(
+        select(models.DataSource.id, models.DataSource.status).where(
+            models.DataSource.provider_code == provider_code
+        )
+    ).all()
+    if not rows:
+        return DataUseRights.UNKNOWN
+    if len(rows) > 1:
+        return DataUseRights.UNKNOWN
+    if rows[0][1] != APPLICABLE_PROVIDER_STATUS:
+        return DataUseRights.UNKNOWN
+    _, reason = resolve_policy(
+        session,
+        provider_id=rows[0][0],
+        dataset_identifier=dataset_identifier,
+        at=at,
+        purpose=PolicyPurpose.STORAGE,
+    )
+    if reason is None:
+        return DataUseRights.STORE_ALLOWED
+    return DataUseRights.UNKNOWN
 
 
 def resolve_policy(
