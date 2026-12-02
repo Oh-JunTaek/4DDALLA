@@ -353,6 +353,9 @@ class SourceDiscovery:
                 duplicate.update(indices)
 
         candidates: list[SourceCandidate] = []
+        hit_channels = {
+            (provider_id, hit.url): hit.channel_hint for provider_id, hit in hits
+        }
         for index, (provider_id, title, evidence, url) in enumerate(raw):
             issue_code = flagged.get(index)
             review_flags: list[str] = []
@@ -369,6 +372,10 @@ class SourceDiscovery:
                     searched_terms=terms if provider_id is not None else (),
                     evidence=(evidence,),
                     source_ref=None,
+                    discovered_by_provider_id=provider_id,
+                    channel_hint=hit_channels.get((provider_id, url))
+                    if provider_id is not None
+                    else None,
                     source_identity_status=SourceIdentityStatus.REVIEW_REQUIRED,
                     collection_permission=CollectionPermissionStatus.UNKNOWN,
                     url_safety_issue=issue_code,

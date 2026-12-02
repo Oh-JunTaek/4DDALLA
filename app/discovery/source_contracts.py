@@ -100,6 +100,8 @@ class SourceDiscoveryInput(ContractModel):
     )
     @classmethod
     def _no_blank_values(cls, value):
+        if value is None:
+            return None
         if isinstance(value, str):
             if value != value.strip() or not value.strip():
                 raise ValueError("must be a non-blank string without outer whitespace")
@@ -128,6 +130,9 @@ class SourceSearchHit(ContractModel):
     url: str = Field(min_length=1)
     title: str | None = None
     snippet: str | None = None
+    #: Optional channel hint from the provider (homepage/blog/social/etc.).
+    #: A hint is not a channel classification and never upgrades officiality.
+    channel_hint: str | None = None
 
 
 class SourceSearchPage(ContractModel):
@@ -170,6 +175,10 @@ class SourceCandidate(ContractModel):
     found_at: datetime | None = None  # 엔진/호출자가 기록한 발견 시각(관찰값)
     searched_terms: tuple[str, ...] = ()
     evidence: tuple[SourceEvidenceKind, ...] = ()
+    #: 후보를 발견하게 한 공급자(검색 히트)와 그 공급자가 제공한 채널 단서.
+    #: 후보의 공식성 판정과는 무관한 계보·검수 정보다.
+    discovered_by_provider_id: str | None = None
+    channel_hint: str | None = None
     #: 동일성 판단 근거(호출자/공급자 제공 어휘; 엔진이 판정·추론하지 않음)
     identity_basis: tuple[str, ...] = ()
     source_ref: SourceRef | None = None

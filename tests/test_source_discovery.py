@@ -269,6 +269,8 @@ def test_success_candidates_and_defaults() -> None:
         assert candidate.store_id == _STORE_ID
         assert candidate.brand_id == _BRAND_ID
         assert candidate.searched_terms == ("origin",)
+        assert candidate.discovered_by_provider_id == provider.provider_id
+        assert candidate.channel_hint is None
         assert candidate.evidence == (SourceEvidenceKind.PROVIDER_SEARCH_HIT,)
         assert candidate.source_identity_status is SourceIdentityStatus.REVIEW_REQUIRED
         assert candidate.collection_permission is CollectionPermissionStatus.UNKNOWN
@@ -278,6 +280,20 @@ def test_success_candidates_and_defaults() -> None:
         _PERMISSION,
     ]
     assert provider.requests[0].terms == ("origin",)
+
+
+def test_provider_channel_hint_is_recorded_but_not_used_as_verdict() -> None:
+    hit = SourceSearchHit(
+        url="https://example.com/blog",
+        title="Official Blog",
+        channel_hint="official_blog",
+    )
+    provider = _RecordingProvider(hits=(hit,))
+    result = SourceDiscovery({provider.provider_id: provider}).execute(make_input())
+    (candidate,) = result.candidates
+    assert candidate.channel_hint == "official_blog"
+    assert candidate.discovered_by_provider_id == provider.provider_id
+    assert candidate.source_identity_status is SourceIdentityStatus.REVIEW_REQUIRED
 
 
 def test_official_link_seed_is_candidate_not_verdict() -> None:
