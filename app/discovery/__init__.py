@@ -28,6 +28,7 @@ from .http_budget import (
     POC_BUDGET_PARAMS,
     HttpBudget,
 )
+from .permission_gate import PolicySearchPermissionGate, SearchPermissionGate
 from .providers import (
     DEFAULT_PROVIDER_CONTRACT_VERSION,
     SYNTHETIC_PLACES,
@@ -46,6 +47,7 @@ from .semas_provider import (
 )
 from .source_contracts import (
     DEFAULT_SOURCE_CONTRACT_VERSION,
+    SEARCH_PERMISSION_DENIED,
     SOURCE_DUPLICATE_URL,
     SOURCE_NAME_COLLISION,
     SOURCE_PERMISSION_NOT_ALLOWED,
@@ -112,6 +114,7 @@ __all__ = [
     "ISSUE_UNSAFE_FINAL_URL",
     "ISSUE_URL_UNSAFE",
     "POC_BUDGET_PARAMS",
+    "SEARCH_PERMISSION_DENIED",
     "SEMAS_BASE_ENDPOINT",
     "SEMAS_OPERATION",
     "SEMAS_PROVIDER_ID",
@@ -133,11 +136,13 @@ __all__ = [
     "FetchedContent",
     "HttpBudget",
     "PlaceSearchProvider",
+    "PolicySearchPermissionGate",
     "ProviderExecutionError",
     "ProviderPlace",
     "ProviderPlaceRef",
     "ProviderSearchPage",
     "ProviderSearchRequest",
+    "SearchPermissionGate",
     "SemasPlaceProvider",
     "SourceCandidate",
     "SourceDiscovery",

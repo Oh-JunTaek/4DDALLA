@@ -50,6 +50,7 @@ SOURCE_PERMISSION_NOT_ALLOWED = "source.permission_not_allowed"
 SOURCE_URL_UNSAFE = "source.url_unsafe"
 SOURCE_NAME_COLLISION = "source.name_collision"
 SOURCE_DUPLICATE_URL = "source.duplicate_url"
+SEARCH_PERMISSION_DENIED = "source.search_permission_denied"
 
 
 class SourceEvidenceKind(StrEnum):

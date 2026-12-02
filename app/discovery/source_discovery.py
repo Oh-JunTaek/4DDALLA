@@ -36,9 +36,11 @@ from app.contracts.enums import (
     SourceIdentityStatus,
 )
 from app.contracts.envelope import ExecutionIssue
+from app.discovery.permission_gate import SearchPermissionGate
 from app.discovery.providers import ProviderExecutionError
 from app.discovery.source_contracts import (
     DEFAULT_SOURCE_CONTRACT_VERSION,
+    SEARCH_PERMISSION_DENIED,
     SOURCE_DUPLICATE_URL,
     SOURCE_NAME_COLLISION,
     SOURCE_PERMISSION_NOT_ALLOWED,
@@ -240,7 +242,11 @@ class SourceDiscovery:
     and actual HTTP accounting stays provider/adapter-owned (OPEN-005).
     """
 
-    def __init__(self, providers: Mapping[str, SourceSearchProvider]) -> None:
+    def __init__(
+        self,
+        providers: Mapping[str, SourceSearchProvider],
+        permission_gate: SearchPermissionGate | None = None,
+    ) -> None:
         for provider_id, provider in providers.items():
             if provider.provider_id != provider_id:
                 raise ValueError(
@@ -248,6 +254,10 @@ class SourceDiscovery:
                     f"provider_id {provider.provider_id!r}"
                 )
         self._providers = dict(providers)
+        #: Optional pre-call policy edge.  Validation-only wiring (the direct
+        #: unit form) leaves it ``None``; production wiring must pass one so
+        #: an unregistered/amended provider cannot leak a search request.
+        self._permission_gate = permission_gate
 
     def execute(
         self,
@@ -267,11 +277,29 @@ class SourceDiscovery:
         terms = _planned_terms(discovery_input.authorized_terms)
         hits: list[tuple[str, SourceSearchHit]] = []
         issues: list[ExecutionIssue] = []
-        completed = failed = incomplete = 0
+        provider_ids = tuple(self._providers)
+        completed = failed = blocked = incomplete = 0
         skipped_over_budget = 0
         budget_left = discovery_input.search_budget
 
         for provider_id, provider in self._providers.items():
+            if self._permission_gate is not None:
+                try:
+                    gate_denied = not self._permission_gate.allows(provider_id)
+                except Exception:  # noqa: BLE001 - gate failure must not leak
+                    gate_denied = True
+                if gate_denied:
+                    blocked += 1
+                    issues.append(
+                        _issue(
+                            SEARCH_PERMISSION_DENIED,
+                            run_id=run_id,
+                            job_id=job_id,
+                            provider_id=provider_id,
+                            reason="provider was not permitted for a pre-call search",
+                        )
+                    )
+                    continue
             if budget_left is not None:
                 if budget_left <= 0:
                     skipped_over_budget += 1
@@ -441,13 +469,18 @@ class SourceDiscovery:
                     )
                 )
 
-        if completed == 0:
-            status = (
-                ExecutionStatus.FAILED
-                if (failed or skipped_over_budget)
-                else ExecutionStatus.SUCCESS
-            )
-        elif failed or skipped_over_budget:
+        if provider_ids and blocked == len(provider_ids):
+            # No provider was eligible for a call; ordinary non-results must
+            # not be confused with a successful empty search.
+            status = ExecutionStatus.RESTRICTED
+        elif completed == 0:
+            if failed or skipped_over_budget:
+                status = ExecutionStatus.FAILED
+            elif blocked:
+                status = ExecutionStatus.PARTIAL
+            else:
+                status = ExecutionStatus.SUCCESS
+        elif failed or skipped_over_budget or blocked:
             status = ExecutionStatus.PARTIAL
         else:
             status = ExecutionStatus.SUCCESS

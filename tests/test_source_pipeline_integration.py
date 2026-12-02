@@ -17,9 +17,12 @@ from sqlalchemy.orm import Session
 
 from app.contracts.enums import (
     CollectionPermissionStatus,
+    ContentClassification,
     DataUseRights,
     ExecutionStatus,
     PolicyPurpose,
+    PromotionScopeType,
+    ScopeCompleteness,
     SourceIdentityStatus,
 )
 from app.db import models
@@ -39,6 +42,23 @@ from app.discovery.contracts import (
     StoreDiscoveryResult,
 )
 from app.discovery.source_monitor import ISSUE_IDENTITY_UNVERIFIED
+from app.promotion import (
+    ContentAccessGrant,
+    ContentBlock,
+    ContentBlockKind,
+    ContentEvidence,
+    InMemoryContentRepository,
+    PromotionExtractor,
+    PromotionValidator,
+    ScriptedExtractionModel,
+)
+from app.promotion.contracts import (
+    BenefitKind,
+    EvidenceAnchor,
+    ExtractedItem,
+    PromotionCandidateDraft,
+)
+from app.promotion.extraction import ExtractionModelResponse
 from app.storage import StoreStorage, find_stores_within
 
 DATABASE_URL = os.environ.get("DATABASE_URL", "").strip()
@@ -177,6 +197,68 @@ def test_storestorage_to_source_discovery_to_monitoring_gate() -> None:
         assert observation.status.value == "SUCCESS"
         assert observation.extraction_ref is not None
         assert observation.extraction_ref.content_hash
+
+        evidence = ContentEvidence(
+            content_id=uuid4(),
+            version_number=1,
+            source_id=observation.source_id,
+            store_id=views[0].store_id,
+            url=observation.url,
+            content_hash=observation.extraction_ref.content_hash,
+            observed_at=observation.extraction_ref.observed_at,
+            blocks=(
+                ContentBlock(
+                    block_id="main",
+                    kind=ContentBlockKind.HTML,
+                    text="<main><p>Synthetic offer</p></main>",
+                ),
+            ),
+            access=ContentAccessGrant(
+                identity_status=SourceIdentityStatus.VERIFIED,
+                collection_permission=CollectionPermissionStatus.ALLOWED,
+                permitted_purposes=(PolicyPurpose.PROCESSING,),
+            ),
+        )
+        assert evidence.content_hash == observation.extraction_ref.content_hash
+        extractor = PromotionExtractor(
+            InMemoryContentRepository([evidence]),
+            ScriptedExtractionModel(
+                [
+                    ExtractionModelResponse(
+                        candidates=(
+                            PromotionCandidateDraft(
+                                title="Synthetic offer",
+                                items=(
+                                    ExtractedItem(
+                                        name="Synthetic item",
+                                        benefit_kind=BenefitKind.DISCOUNT,
+                                        list_price_krw=5000,
+                                        sale_price_krw=4000,
+                                    ),
+                                ),
+                                start_at=datetime(2026, 10, 1, tzinfo=UTC),
+                                end_at=datetime(2026, 10, 31, tzinfo=UTC),
+                                scope_type=PromotionScopeType.ALL_STORES,
+                                scope_complete=ScopeCompleteness.COMPLETE,
+                                evidence=(
+                                    EvidenceAnchor(target="main", quote="Synthetic offer"),
+                                ),
+                            ),
+                        ),
+                        classification=ContentClassification.PROMOTION,
+                    )
+                ]
+            )
+        )
+        extracted = extractor.execute(evidence.content_id)
+        assert extracted.execution_status.value == "SUCCESS"
+        assert len(extracted.candidates) == 1
+        validation = PromotionValidator().validate(
+            extracted.candidates[0],
+            evidence,
+            validated_at=datetime(2026, 12, 2, tzinfo=UTC),
+        )
+        assert validation.status.value == "VALIDATED"
     finally:
         session.rollback()
         session.close()

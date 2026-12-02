@@ -21,6 +21,7 @@ from app.contracts.enums import (
     SourceIdentityStatus,
 )
 from app.discovery import (
+    SEARCH_PERMISSION_DENIED,
     SYNTHETIC_SOURCE_HITS,
     SourceCandidate,
     SourceDiscovery,
@@ -446,3 +447,55 @@ def test_build_source_discovery_input_keeps_terms_authorized_only() -> None:
 
     unnamed = replace(view, display_name=None, branch_name=None)
     assert build_source_discovery_input(unnamed) is None
+
+
+class RecordingPermissionGate:
+    def __init__(self, allowed: set[str]) -> None:
+        self.allowed = allowed
+        self.checks: list[str] = []
+
+    def allows(self, provider_id: str) -> bool:
+        self.checks.append(provider_id)
+        return provider_id in self.allowed
+
+
+def test_permission_gate_denies_before_any_provider_call() -> None:
+    provider = _GateRecordingProvider()
+    gate = RecordingPermissionGate(set())
+    result = SourceDiscovery({provider.provider_id: provider}, gate).execute(make_input())
+    assert result.status is ExecutionStatus.RESTRICTED
+    assert [issue.error_code for issue in result.issues] == [SEARCH_PERMISSION_DENIED]
+    assert result.candidates == []
+    assert gate.checks == [provider.provider_id]
+    assert provider.calls == 0
+
+
+def test_permission_gate_partial_denial_is_NOT_SUCCESS() -> None:
+    allowed = _GateRecordingProvider()
+    denied = _GateRecordingProvider()
+    denied.provider_id = "denied"
+    gate = RecordingPermissionGate({allowed.provider_id})
+    result = SourceDiscovery(
+        {allowed.provider_id: allowed, denied.provider_id: denied},
+        gate,
+    ).execute(make_input())
+    assert result.status is ExecutionStatus.PARTIAL
+    assert allowed.calls == 1
+    assert denied.calls == 0
+    assert denied.provider_id in gate.checks
+
+
+class _GateRecordingProvider:
+    provider_id = "synthetic-source"
+    contract_version = "1.0.0"
+
+    def __init__(self) -> None:
+        self.calls = 0
+
+    def search(self, request: SourceSearchRequest) -> SourceSearchPage:
+        self.calls += 1
+        return SourceSearchPage(
+            provider_id=self.provider_id,
+            contract_version=self.contract_version,
+            hits=SYNTHETIC_SOURCE_HITS,
+        )

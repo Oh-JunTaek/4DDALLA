@@ -2,8 +2,8 @@
 
 - Version: 1.0.0
 - Contract namespace: `4ddalla.contracts.v1`
-- Status: CONTRACT_BASELINED (logical contracts; Pydantic implementation pending)
-- Last updated: 2026-11-12 (DOC-001 보완 반영)
+- Status: CONTRACT_BASELINED (logical contracts; Pydantic implementation partial)
+- Last updated: 2026-12-02 (LONG-RUN-05 implementation note; 2026-11-12 baseline otherwise)
 
 ## 1. 공통 Envelope / 실행 결과
 
@@ -67,12 +67,14 @@
 - **입력:** source_content_version ID, 권한 있는 HTML/이미지, 모델·추출 스키마 버전.
 - **출력:** 콘텐츠 유형, 0개 이상 행사 후보, 상품·혜택·금액·기간·이용조건·매장 범위, 필드별 원본 증거, unresolved_fields, 실행 모델/버전.
 - **규칙:** HTML 우선. 이미지 OCR은 bbox/polygon·인식 신뢰도·이미지 ID 보존. 작은 제외 조건 재인식; 판독 불가면 표시. 가격과 메뉴 관계, 연도 누락, 제외 지점 불완전성은 추측하지 않는다. 정상가 없음/1+1/증정은 정상적인 데이터 형태다. 행사 후보 0건은 실패가 아니며('조사·추출 성공, 대상 없음'), 실행 상태(SUCCESS 계열)와 실패/미확인을 구분해 기록한다.
+- **구현 메모(2026-12-02):** 번들/영수증 경계를 `app/promotion/extraction.py`의 `PromotionExtractor`가 소유한다. 후보는 수집·처리 권한이 `VERIFIED`·`ALLOWED`·`PROCESSING`일 때만 생성되며, 권한 게이트 실패는 `RESTRICTED`이고 모델 호출은 0회다. HTML/텍스트 정규화는 `MarkupTextExtractor`, OCR은 `OcrProvider`, 구조화 모델은 `StructuredExtractionModel`로 각각 교체 가능하다. OCR은 선택적이며 실패해도 텍스트 경로의 추출을 지우지 않는다. 도구 계약이 `ScriptedExtractionModel`/`ScriptedOcrProvider`로 대체되는 것은 테스트 경계이고, 실제 모델 호출은 포함하지 않는다. 증거 무결성이 깨진 콘텐츠는 `FAILED`로 보이지만, 후보 0건은 `SUCCESS`/비프로모션으로 성공 상태와 실패 상태를 분리한다.
 
 ## 7. PromotionValidator
 
 - **입력:** 추출 후보, 공식 출처 증거, 원본·추출 버전, 검증 규칙 버전.
 - **출력:** VALIDATED/REVIEW_REQUIRED/REJECTED, checks{code,result}, blocking issues, 증거, 검수 요청.
 - **규칙:** 혜택·가격·기간·필수 조건·지점 제한·원문 근거·모순 검사. 해석 실패는 일괄 REJECTED가 아니라 REVIEW_REQUIRED. 승인된 종료일 미정 예외는 추적·재검증 조건 필수. `VALIDATED` ≠ 자동 공개.
+- **구현 메모(2026-12-02):** `app/promotion/validation.py`의 `PromotionValidator`는 후보 1건과 동일 `ContentEvidence`를 읽는다. 공식성·수집 권한·`PROCESSING` 권한은 별도 게이트이고, 가격 차이는 정수 KRW로 계산한다. 할인율 주장은 정수 퍼센트와 비교하되 ±1%p 이내의 차이는 허용하고, 기간 모순·불완전 제외 목록·미해결 필드는 `REVIEW_REQUIRED`로 남긴다. 정상가 미확인/기간 미정은 자동 REJECT 사유가 아니며, 실재하는 혜택이 전혀 없고 쿠폰도 아니거나 판매가가 기준가보다 큰 경우만 `REJECTED`다. `VALIDATED`는 이 파일의 결과를 그대로 보존할 뿐 공개 상태를 변경하지 않는다.
 
 ## 8. StorePromotionMatcher
 
