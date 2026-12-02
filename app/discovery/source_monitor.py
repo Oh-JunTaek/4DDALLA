@@ -55,11 +55,15 @@ SUPPORTED_COLLECTION_METHODS: frozenset[str] = frozenset(
 #: Media families the monitor can parse as text.  Images are handled as separate
 #: asset metadata; their binary payload is not downloaded or interpreted.
 SUPPORTED_CONTENT_TYPES: dict[str, str] = {
+    "application/atom+xml": "text",
     "application/json": "text",
+    "application/rss+xml": "text",
     "application/xhtml+xml": "html",
+    "application/xml": "text",
     "text/html": "html",
     "text/plain": "text",
     "text/xhtml": "html",
+    "text/xml": "text",
 }
 
 ISSUE_IDENTITY_UNVERIFIED = "monitor.identity_unverified"
@@ -395,6 +399,17 @@ class SourceMonitor:
                     reason="content provider raised an unexpected error; message not propagated",
                 ),
             )
+        return self._observe(source, payload, run_id=run_id, job_id=job_id)
+
+    def observe_response(
+        self,
+        source: SourceMonitorInput,
+        payload: FetchedContent,
+        *,
+        run_id: UUID,
+        job_id: UUID,
+    ) -> SourceMonitorResult:
+        """Classify one already-fetched response without a second fetch."""
         return self._observe(source, payload, run_id=run_id, job_id=job_id)
 
     @staticmethod
