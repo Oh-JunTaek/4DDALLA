@@ -44,6 +44,7 @@ __all__ = [
     "ApplicablePolicy",
     "load_applicable_policies",
     "resolve_policy",
+    "resolve_provider_purpose",
     "resolve_provider_rights",
     "resolve_purpose",
 ]
@@ -143,8 +144,12 @@ def resolve_purpose(
 
     - 빈 목록 → (None, ``policy.unavailable``): 적용 가능 정책 없음
       (만료·미래 효력·범위 불일치·공급자 문제 등).
-    - 서로 다른 (데이터셋 범위, 버전)이 동시에 적용 가능 → (None,
-      ``policy.ambiguous``): 식별 모호성 기본 차단.
+    - 서로 다른 (데이터셋 범위, 버전)이 동시에 적용 가능하거나, 같은
+      범위·버전이라도 적용 가능한 정책 행이 둘 이상이면 (None,
+      ``policy.ambiguous``): 식별 모호성이 있으면 버전 충돌 여부와 관계없이
+      기본 차단한다. 두 행은 같은 (provider, dataset, version)의 UNIQUE
+      제약 아래에서는 발생할 수 없지만, 손상된 상태나 여러 개의 ID를
+      주입한 호출자에 대해서도 보수적으로 닫아야 한다.
     - 단일 버전: 목적 행이 명시 True면 (id, None), False거나 행 부재
       (기본 거부)면 (None, ``policy.purpose_denied``).
     """
@@ -153,12 +158,47 @@ def resolve_purpose(
     signatures = {
         (policy.dataset_identifier, policy.policy_version) for policy in policies
     }
-    if len(signatures) > 1:
+    policy_ids = {policy.policy_id for policy in policies}
+    if len(signatures) > 1 or len(policy_ids) > 1:
         return None, SKIP_POLICY_AMBIGUOUS
     purposes = dict(policies[0].purposes)
     if purposes.get(purpose.value) is True:
         return policies[0].policy_id, None
     return None, SKIP_POLICY_DENIED
+
+
+def resolve_provider_purpose(
+    session: Session,
+    *,
+    provider_code: str,
+    dataset_identifier: str | None,
+    purpose: PolicyPurpose,
+    at: datetime,
+) -> tuple[UUID | None, str | None]:
+    """공급자 상태 + 정책 범위·적용창과 단일 목적을 함께 판정한다.
+
+    ``resolve_provider_rights``의 STORAGE 전용 판정과 동일한 공급자 게이트를
+    재사용하지만, 목적은 호출자가 지정한다. 반환값은 ``(policy_id, None)``이면
+    허용, ``(None, reason)``이면 기본 차단이다.
+    """
+    rows = session.execute(
+        select(models.DataSource.id, models.DataSource.status).where(
+            models.DataSource.provider_code == provider_code
+        )
+    ).all()
+    if not rows:
+        return None, SKIP_PROVIDER
+    if len(rows) > 1:
+        return None, SKIP_PROVIDER_AMBIGUOUS
+    if rows[0][1] != APPLICABLE_PROVIDER_STATUS:
+        return None, SKIP_PROVIDER_INACTIVE
+    return resolve_policy(
+        session,
+        provider_id=rows[0][0],
+        dataset_identifier=dataset_identifier,
+        at=at,
+        purpose=purpose,
+    )
 
 
 def resolve_provider_rights(
@@ -176,23 +216,12 @@ def resolve_provider_rights(
     value is only a candidate declaration; the storage service rechecks the
     policy and the candidate's own gate before persisting anything.
     """
-    rows = session.execute(
-        select(models.DataSource.id, models.DataSource.status).where(
-            models.DataSource.provider_code == provider_code
-        )
-    ).all()
-    if not rows:
-        return DataUseRights.UNKNOWN
-    if len(rows) > 1:
-        return DataUseRights.UNKNOWN
-    if rows[0][1] != APPLICABLE_PROVIDER_STATUS:
-        return DataUseRights.UNKNOWN
-    _, reason = resolve_policy(
+    _, reason = resolve_provider_purpose(
         session,
-        provider_id=rows[0][0],
+        provider_code=provider_code,
         dataset_identifier=dataset_identifier,
-        at=at,
         purpose=PolicyPurpose.STORAGE,
+        at=at,
     )
     if reason is None:
         return DataUseRights.STORE_ALLOWED

@@ -28,7 +28,12 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any, Protocol
 
-from app.contracts.enums import DataUseRights, ExecutionStatus, ObservationSource
+from app.contracts.enums import (
+    DataUseRights,
+    ExecutionStatus,
+    ObservationSource,
+    PolicyPurpose,
+)
 from app.discovery.contracts import (
     StoreDiscoveryInput,
     StoreDiscoveryResult,
@@ -98,6 +103,22 @@ class PipelineReport:
     @property
     def blocked(self) -> bool:
         return any(outcome.status == "blocked" for outcome in self.stages)
+
+    @property
+    def exit_code(self) -> int:
+        """CLI 종료 코드: 부분 성공(2)은 완전 실패(1)와 구분한다.
+
+        ``failed``는 검색/저장 예외처럼 전체 실행을 실패시킨 경우, ``blocked``
+        는 전부 권리 차단, ``partial``은 일부 저장·일부 차단 또는 공급자
+        일부 실패를 뜻한다. 부분 성공은 "실패"와 같지만 동일한 exit code로
+        둘러 표현하지 않고 2로 되돌려 상위 자동화가 재시도와 완전 실패를
+        구분할 수 있게 한다. 0은 전부 정상 완료다.
+        """
+        if self.failed or self.blocked:
+            return 1
+        if self.partial:
+            return 2
+        return 0
 
 
 class StoreSink(Protocol):
@@ -458,13 +479,33 @@ def main(argv: Sequence[str] | None = None) -> int:
     provider_rights: dict[str, DataUseRights] = {}
     if wants_semas and real and store:
         from app.discovery.semas_provider import DATASET_ID
-        from app.storage.policy import resolve_provider_rights
+        from app.storage.policy import (
+            resolve_provider_purpose,
+            resolve_provider_rights,
+        )
 
-        provider_rights["semas"] = resolve_provider_rights(
+        # 수집에 나서기 전에 수집(COLLECTION)과 저장(STORAGE)을 서로 다른
+        # 목적 게이트로 각각 확인한다. 하나만 허용된 상태는 그 자체로
+        # 수집·저장 권한이 아니므로 공급자는 UNKNOWN으로 남는다.
+        storage_rights = resolve_provider_rights(
             store_session,
             provider_code="semas",
             dataset_identifier=DATASET_ID,
             at=datetime.now(UTC),
+        )
+        collection_policy, _collection_reason = resolve_provider_purpose(
+            store_session,
+            provider_code="semas",
+            dataset_identifier=DATASET_ID,
+            purpose=PolicyPurpose.COLLECTION,
+            at=datetime.now(UTC),
+        )
+        supported = (
+            storage_rights is DataUseRights.STORE_ALLOWED
+            and collection_policy is not None
+        )
+        provider_rights["semas"] = (
+            DataUseRights.STORE_ALLOWED if supported else DataUseRights.UNKNOWN
         )
     providers = _build_provider_registry(
         args.provider or ["synthetic"],
@@ -492,6 +533,4 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(line)
     if store:
         store_session.close()
-    if report.failed or report.blocked:
-        return 1
-    return 0
+    return report.exit_code

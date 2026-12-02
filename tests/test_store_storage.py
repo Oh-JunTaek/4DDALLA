@@ -54,6 +54,7 @@ from app.storage import (
     plan_candidate,
     select_storage_policy,
 )
+from app.storage.policy import resolve_provider_purpose, resolve_provider_rights
 from app.storage.service import _ApplicablePolicy
 
 VERSIONS = Path(__file__).resolve().parents[1] / "alembic" / "versions"
@@ -153,6 +154,16 @@ def test_select_storage_policy_ambiguous_scope_or_version() -> None:
     c = _fact(_uuid.uuid4(), None, 2, storage=True)
     assert select_storage_policy([a, b]) == (None, SKIP_POLICY_AMBIGUOUS)
     assert select_storage_policy([a, c]) == (None, SKIP_POLICY_AMBIGUOUS)
+
+
+def test_select_storage_policy_same_scope_and_version_multiple_rows_is_ambiguous() -> (
+    None
+):
+    # A repeated row with the same (dataset, version) is not a stronger signal;
+    # without an unambiguous single policy the conservative answer is blocked.
+    a = _fact(_uuid.uuid4(), None, 1, storage=True)
+    b = _fact(_uuid.uuid4(), None, 1, storage=True)
+    assert select_storage_policy([a, b]) == (None, SKIP_POLICY_AMBIGUOUS)
 
 
 # --- DB-free: read parameter validation -------------------------------------
@@ -344,6 +355,46 @@ def _counts(session: Session) -> tuple[int, int, int]:
         len(session.scalars(select(models.ProviderPlaceRef)).all()),
         len(session.scalars(select(models.PlaceObservation)).all()),
     )
+
+
+@pytest.mark.skipif(not DATABASE_URL, reason="DATABASE_URL not set (live tier)")
+def test_provider_collection_and_storage_purposes_are_resolved_separately() -> None:
+    engine = create_db_engine(DATABASE_URL)
+    session = Session(engine)
+    try:
+        provider, policy = _seed(
+            session,
+            purposes=(("COLLECTION", True),),
+        )
+        collected = resolve_provider_purpose(
+            session,
+            provider_code=provider.provider_code,
+            dataset_identifier=None,
+            purpose=PolicyPurpose.COLLECTION,
+            at=_NOW,
+        )
+        storage = resolve_provider_purpose(
+            session,
+            provider_code=provider.provider_code,
+            dataset_identifier=None,
+            purpose=PolicyPurpose.STORAGE,
+            at=_NOW,
+        )
+        assert collected == (policy.id, None)
+        assert storage == (None, SKIP_POLICY_DENIED)
+        assert (
+            resolve_provider_rights(
+                session,
+                provider_code=provider.provider_code,
+                dataset_identifier=None,
+                at=_NOW,
+            ).value
+            == "UNKNOWN"
+        )
+    finally:
+        session.rollback()
+        session.close()
+        engine.dispose()
 
 
 class TestLiveStoreStorage:

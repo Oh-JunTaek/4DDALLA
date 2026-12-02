@@ -86,20 +86,24 @@ def main() -> int:
             )
         )
         if provider is None:
-            if apply:
-                provider = models.DataSource(
-                    provider_code=args.provider_code,
-                    name=PROVIDER_NAME,
-                    status="ACTIVE",
-                    endpoint_base="https://apis.data.go.kr/B553077/api/open/sdsc2",
-                    contract_version="1.0.0",
-                    docs_checked_at=checked_at,
-                )
-                session.add(provider)
-                session.flush()
-                print(f"created provider: {provider.provider_code}")
-            else:
+            if not apply:
+                # dry-run은 제공자 행이 없을 때 정책 조회의 FK를 단정하지 않고,
+                # 실제로 실행됐다면 만들어질 두 단계만 정확히 보고한다.
                 print(f"would create provider: {args.provider_code}")
+                print("would create policy version 1 with explicit purpose decisions")
+                session.rollback()
+                return 0
+            provider = models.DataSource(
+                provider_code=args.provider_code,
+                name=PROVIDER_NAME,
+                status="ACTIVE",
+                endpoint_base="https://apis.data.go.kr/B553077/api/open/sdsc2",
+                contract_version="1.0.0",
+                docs_checked_at=checked_at,
+            )
+            session.add(provider)
+            session.flush()
+            print(f"created provider: {provider.provider_code}")
         else:
             print(f"provider exists: {provider.provider_code} (unchanged)")
 

@@ -73,6 +73,8 @@ def test_store_stage_distinguishes_partial_and_complete_blockage() -> None:
     stages = {outcome.stage: outcome for outcome in report.stages}
     assert stages["3.store"].status == "partial"
     assert stages["3.store"].error_code == "store.partially_blocked"
+    assert not report.failed and report.partial
+    assert report.exit_code == 2  # 부분 성공은 완전 실패(1)와 다른 종료 코드
 
     blocked = Pipeline(
         providers={"synthetic": SyntheticPlaceProvider()},
@@ -89,6 +91,8 @@ def test_store_stage_distinguishes_partial_and_complete_blockage() -> None:
     stages = {outcome.stage: outcome for outcome in report.stages}
     assert stages["3.store"].status == "blocked"
     assert stages["3.store"].error_code == "store.blocked"
+    assert report.blocked
+    assert report.exit_code == 1
 
 
 def test_dry_run_is_default_and_makes_no_calls_or_stores() -> None:
