@@ -50,6 +50,10 @@ class StoreIdentityEvidence:
     display_name: str | None = None
     brand_id: UUID | None = None
     identity_verified: bool = True
+    #: Set only when an official source has been authoritatively linked to this
+    #: internal store (not merely a similar name).  This permits a single-store
+    #: claim for an independent venue with no brand entity.
+    direct_store_identity_verified: bool = False
     evidence_refs: tuple[str, ...] = ()
 
 
@@ -115,6 +119,11 @@ class StorePromotionMatcher:
         elif candidate.brand_id != store.brand_id:
             reason_codes.append(REASON_BRAND_MISMATCH)
         brand_match = brand_identity_known and candidate.brand_id == store.brand_id
+        direct_identity = (
+            store.direct_store_identity_verified
+            and candidate.brand_id is None
+            and store.brand_id is None
+        )
 
         store_name = store.display_name
         excluded_label = next(
@@ -145,14 +154,17 @@ class StorePromotionMatcher:
             reason_codes.append(REASON_EXCLUDED)
         elif included_label is not None:
             # An explicit inclusion label alone is not identity proof: the
-            # event and the store must still belong to the same verified brand.
-            if brand_match:
+            # event and the store must still belong to the same verified brand,
+            # unless an official-source direct link establishes the store.
+            if brand_match or direct_identity:
                 confirmed = True
                 reason_codes.append(REASON_CONFIRMED)
             else:
                 reason_codes.append(REASON_BRAND_MISMATCH)
         elif candidate.scope_type is PromotionScopeType.ALL_STORES:
-            if candidate.scope_complete is ScopeCompleteness.COMPLETE and brand_match:
+            if candidate.scope_complete is ScopeCompleteness.COMPLETE and (
+                brand_match or direct_identity
+            ):
                 confirmed = True
                 reason_codes.append(REASON_CONFIRMED)
             elif candidate.scope_complete is not ScopeCompleteness.COMPLETE:
@@ -165,7 +177,7 @@ class StorePromotionMatcher:
             if not candidate.excluded_store_labels:
                 reason_codes.append(REASON_EXCLUSION_UNITEMIZED)
             elif candidate.scope_complete is ScopeCompleteness.COMPLETE:
-                if brand_match:
+                if brand_match or direct_identity:
                     confirmed = True
                     reason_codes.append(REASON_CONFIRMED)
                 else:
@@ -199,7 +211,7 @@ class StorePromotionMatcher:
             elif manual_decision.status is StoreApplicabilityStatus.CONFIRMED:
                 if not revision_matches or store.identity_verified is not True:
                     reason_codes.append(REASON_MANUAL_EVIDENCE_MISSING)
-                elif not brand_match:
+                elif not brand_match and not direct_identity:
                     reason_codes.append(REASON_BRAND_UNVERIFIED)
                 elif manual_decision.evidence_refs:
                     if excluded_label is not None:
@@ -214,7 +226,7 @@ class StorePromotionMatcher:
         if (
             not revision_matches
             or validation.status is not PromotionValidationStatus.VALIDATED
-            or not brand_match
+            or (not brand_match and not direct_identity)
             or store.identity_verified is not True
         ):
             confirmed = False

@@ -45,6 +45,53 @@ class Promotion(Base):
         server_default=sa.func.now(),
         onupdate=sa.func.now(),
     )
+    cancelled_at: Mapped[datetime.datetime | None] = mapped_column(
+        sa.DateTime(timezone=True), nullable=True
+    )
+
+
+class StoreDisplayState(Base):
+    """Current store-side publication state; absence is deliberately blocking.
+
+    A row is an authority snapshot, not a projection.  A missing row means the
+    store's operational, permission, or revalidation state has not been
+    established, so readers must fail closed rather than infer a safe default.
+    """
+
+    __tablename__ = "store_display_state"
+
+    store_id: Mapped[uuid.UUID] = mapped_column(
+        PGUUID(as_uuid=True),
+        sa.ForeignKey("stores.id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    operational_state: Mapped[str] = mapped_column(sa.Text(), nullable=False)
+    emergency_blocked: Mapped[bool] = mapped_column(
+        sa.Boolean(), nullable=False, server_default=sa.false()
+    )
+    display_permission: Mapped[str] = mapped_column(sa.Text(), nullable=False)
+    display_permission_expires_at: Mapped[datetime.datetime | None] = mapped_column(
+        sa.DateTime(timezone=True), nullable=True
+    )
+    revalidation_required: Mapped[bool] = mapped_column(
+        sa.Boolean(), nullable=False, server_default=sa.false()
+    )
+    updated_at: Mapped[datetime.datetime] = mapped_column(
+        sa.DateTime(timezone=True),
+        nullable=False,
+        server_default=sa.func.now(),
+    )
+
+    __table_args__ = (
+        sa.CheckConstraint(
+            "operational_state IN ('OPEN','CLOSED','UNKNOWN')",
+            name="ck_store_display_state_operational",
+        ),
+        sa.CheckConstraint(
+            "display_permission IN ('GRANTED','NOT_GRANTED','REVOKED')",
+            name="ck_store_display_state_display_permission",
+        ),
+    )
 
 
 class PromotionRevision(Base):

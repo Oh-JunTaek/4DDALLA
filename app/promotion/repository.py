@@ -17,12 +17,14 @@ from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID, uuid4
 
-from sqlalchemy import select, update
+from pydantic import ValidationError
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.contracts.enums import (
     CollectionPermissionStatus,
     PolicyPurpose,
+    PromotionValidationStatus,
     SourceIdentityStatus,
 )
 from app.db import models
@@ -40,7 +42,12 @@ from app.promotion.contracts import (
     PromotionValidationResult,
 )
 from app.promotion.matching import StoreApplicabilityResult
-from app.promotion.publication import PublicationBucket, PublicationResult
+from app.promotion.publication import (
+    PublicationBucket,
+    PublicationResult,
+    PublicDiscountProjection,
+    time_windows_are_unresolved,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -63,6 +70,22 @@ def _now_or(value: datetime | None) -> datetime:
     if value.tzinfo is None or value.utcoffset() is None:
         raise ValueError("timestamp must be timezone-aware")
     return value
+
+
+def _validated_projection(projection: Any) -> dict[str, Any] | None:
+    """Return a strictly validated projection payload, or None if it cannot be shown.
+
+    Revalidation uses the same Pydantic projection model that produced the value.
+    Unknown fields and malformed nested items fail closed rather than leaking an
+    internal field or rendering an invalid amount.
+    """
+    if not isinstance(projection, dict):
+        return None
+    try:
+        validated = PublicDiscountProjection.model_validate(projection)
+    except (ValidationError, TypeError, ValueError):
+        return None
+    return validated.model_dump(mode="json")
 
 
 class PostgresContentRepository:
@@ -132,19 +155,33 @@ class PostgresContentRepository:
         return evidence
 
     def _access_grant(self, version_id: UUID) -> ContentAccessGrant:
+        now = datetime.now(UTC)
         rows = list(
             self._session.scalars(
                 select(models.ContentAccessEvent)
                 .where(
                     models.ContentAccessEvent.content_version_id == version_id,
-                    models.ContentAccessEvent.revoked_at.is_(None),
+                    models.ContentAccessEvent.granted_at <= now,
                 )
-                .order_by(models.ContentAccessEvent.granted_at.desc())
+                .order_by(
+                    models.ContentAccessEvent.granted_at,
+                    models.ContentAccessEvent.id,
+                )
+            )
+        )
+        # Postgres orders NULLs last by default for ASC; a revocation row must
+        # be the latest decision even though its granted_at can be identical to
+        # the grant it supersedes.  Put non-revoked rows first for equal times.
+        rows.sort(
+            key=lambda row: (
+                row.granted_at,
+                0 if row.revoked_at is None else 1,
+                str(row.id),
             )
         )
         identity = SourceIdentityStatus.REVIEW_REQUIRED
         collection = CollectionPermissionStatus.UNKNOWN
-        purposes: set[PolicyPurpose] = set()
+        latest_by_purpose: dict[str, models.ContentAccessEvent] = {}
         for row in rows:
             if row.identity_status is not None:
                 try:
@@ -156,8 +193,18 @@ class PostgresContentRepository:
                     collection = CollectionPermissionStatus(row.collection_permission)
                 except ValueError:
                     pass
+            purpose = row.purpose
+            if purpose:
+                latest_by_purpose[purpose] = row
+
+        purposes: set[PolicyPurpose] = set()
+        for purpose in latest_by_purpose.values():
+            if purpose.revoked_at is not None and purpose.revoked_at <= now:
+                # A later revocation must not be undone by a still-valid older
+                # grant for the same purpose.
+                continue
             try:
-                purposes.add(PolicyPurpose(row.purpose))
+                purposes.add(PolicyPurpose(purpose.purpose))
             except ValueError:
                 continue
         return ContentAccessGrant(
@@ -351,6 +398,7 @@ class PromotionPersistence:
         store_id: UUID,
         now: datetime | None = None,
     ) -> models.PublicationRecord | None:
+        evaluated_at = _now_or(now)
         projection = result.projection
         if projection is None:
             projection_payload = None
@@ -366,12 +414,39 @@ class PromotionPersistence:
             projection_hash = hashlib.sha256(digest.encode("utf-8")).hexdigest()
         decision_tag = projection_hash or "|".join(result.reason_codes)
         idempotency_key = f"{promotion.id}:{store_id}:{revision.id}:{result.bucket.value}:{decision_tag}"
+
+        # Serialize decisions for this (store, promotion) pair.  This is a
+        # transaction-scoped advisory lock; it is released at commit/rollback.
+        lock_key = int.from_bytes(
+            hashlib.sha256(f"{store_id}:{promotion.id}".encode()).digest()[:8],
+            "big",
+            signed=True,
+        )
+        self._session.execute(select(func.pg_advisory_xact_lock(lock_key)))
         if self._session.scalar(
             select(models.PublicationRecord.id).where(
                 models.PublicationRecord.idempotency_key == idempotency_key
             )
         ):
             return None
+
+        # Retire the previous current generation before inserting the new one.
+        current_records = list(
+            self._session.scalars(
+                select(models.PublicationRecord).where(
+                    models.PublicationRecord.store_id == store_id,
+                    models.PublicationRecord.promotion_id == promotion.id,
+                    models.PublicationRecord.retired_at.is_(None),
+                )
+            )
+        )
+        for current_record in current_records:
+            current_record.retired_at = evaluated_at
+        if current_records:
+            # The partial unique index covers retired_at IS NULL; flush the
+            # retirement before inserting the next current row.
+            self._session.flush()
+
         record = models.PublicationRecord(
             id=uuid4(),
             promotion_id=promotion.id,
@@ -382,20 +457,11 @@ class PromotionPersistence:
             projection=projection_payload,
             projection_hash=projection_hash,
             idempotency_key=idempotency_key,
-            evaluated_at=_now_or(now),
+            evaluated_at=evaluated_at,
         )
         self._session.add(record)
         self._session.flush()
-        if result.bucket.value != "CONFIRMED_LIST":
-            self._session.execute(
-                update(models.PublicationRecord)
-                .where(
-                    models.PublicationRecord.store_id == store_id,
-                    models.PublicationRecord.promotion_id == promotion.id,
-                    models.PublicationRecord.id != record.id,
-                )
-                .values(retired_at=_now_or(now))
-            )
+
         current = self._session.scalar(
             select(models.StorePromotion).where(
                 models.StorePromotion.store_id == store_id,
@@ -415,6 +481,14 @@ class PromotionPersistence:
                 )
             )
             self._session.flush()
+        elif (
+            current is not None
+            and applicability is not None
+            and current.decision_source != "MANUAL"
+        ):
+            current.status = applicability.status.value
+            current.reason_codes = list(applicability.reason_codes)
+            current.evidence_refs = list(applicability.evidence_refs)
         return record
 
 
@@ -441,8 +515,18 @@ def find_published_projection(
     category: str | None = None,
     limit: int | None = None,
 ) -> list[dict[str, Any]]:
-    """Return non-hidden projected publication payloads sorted by proximity."""
+    """Return currently publishable projection payloads sorted by proximity.
+
+    A publication record is not itself an authorization.  Readers re-check the
+    authoritative current DB state so a stale projection cannot survive a
+    closure, emergency block, permission expiry, cancellation, newer revision,
+    or rev-required transition.
+    """
     statement = select(
+        models.PublicationRecord.id,
+        models.PublicationRecord.promotion_id,
+        models.PublicationRecord.store_id,
+        models.PublicationRecord.promotion_revision_id,
         models.PublicationRecord.projection,
         models.PublicationRecord.evaluated_at,
     ).where(
@@ -453,14 +537,103 @@ def find_published_projection(
     if store_id is not None:
         statement = statement.where(models.PublicationRecord.store_id == store_id)
     rows = list(session.execute(statement))
+    if not rows:
+        return []
     now = datetime.now(UTC)
+    promotion_ids = {row.promotion_id for row in rows}
+    store_ids = {row.store_id for row in rows}
+
+    stores = {
+        store.id: store
+        for store in session.scalars(
+            select(models.Store).where(models.Store.id.in_(store_ids))
+        )
+    }
+    promotions = {
+        promotion.id: promotion
+        for promotion in session.scalars(
+            select(models.Promotion).where(models.Promotion.id.in_(promotion_ids))
+        )
+    }
+    display_states = {
+        state.store_id: state
+        for state in session.scalars(
+            select(models.StoreDisplayState).where(
+                models.StoreDisplayState.store_id.in_(store_ids)
+            )
+        )
+    }
+    current_applicability = {
+        (applicability.store_id, applicability.promotion_id): applicability
+        for applicability in session.scalars(
+            select(models.StorePromotion).where(
+                models.StorePromotion.store_id.in_(store_ids),
+                models.StorePromotion.promotion_id.in_(promotion_ids),
+            )
+        )
+    }
+    revision_rows = list(
+        session.scalars(
+            select(models.PromotionRevision)
+            .where(models.PromotionRevision.promotion_id.in_(promotion_ids))
+            .order_by(
+                models.PromotionRevision.promotion_id,
+                models.PromotionRevision.revision_number.desc(),
+            )
+        )
+    )
+    latest_revisions: dict[UUID, models.PromotionRevision] = {}
+    for revision in revision_rows:
+        latest_revisions.setdefault(revision.promotion_id, revision)
+
     publications: list[dict[str, Any]] = []
-    for projection, evaluated_at in rows:
-        if not isinstance(projection, dict):
+    for row in rows:
+        validated_projection = _validated_projection(row.projection)
+        if validated_projection is None:
             continue
-        if category is not None and projection.get("category") != category:
+        if validated_projection.get("store_id") != str(row.store_id):
             continue
-        end_at = projection.get("end_at")
+
+        store = stores.get(row.store_id)
+        promotion = promotions.get(row.promotion_id)
+        state = display_states.get(row.store_id)
+        if store is None or promotion is None:
+            continue
+        if store.operational_status == "CLOSED":
+            continue
+        if state is None:
+            # Permission, operational state and emergency status are unknown.
+            continue
+        if state.operational_state != "OPEN" or state.emergency_blocked:
+            continue
+        if state.display_permission != "GRANTED":
+            continue
+        if state.revalidation_required:
+            continue
+        if state.display_permission_expires_at is not None:
+            expiry = state.display_permission_expires_at
+            if expiry.tzinfo is None or expiry.utcoffset() is None or expiry <= now:
+                continue
+
+        current_judgment = current_applicability.get((row.store_id, row.promotion_id))
+        if current_judgment is None or current_judgment.status != "CONFIRMED":
+            continue
+
+        revision = latest_revisions.get(row.promotion_id)
+        if (
+            revision is None
+            or revision.id != row.promotion_revision_id
+            or revision.validation_status != PromotionValidationStatus.VALIDATED.value
+        ):
+            continue
+        if promotion.cancelled_at is not None and promotion.cancelled_at <= now:
+            continue
+        if time_windows_are_unresolved(validated_projection.get("time_windows", ())):
+            continue
+
+        if category is not None and validated_projection.get("category") != category:
+            continue
+        end_at = validated_projection.get("end_at")
         if end_at is not None:
             raw_end = str(end_at)
             try:
@@ -473,7 +646,8 @@ def find_published_projection(
                 parsed_end = parsed_end.replace(tzinfo=UTC)
             if parsed_end <= now:
                 continue
-        item = dict(projection)
+
+        item = dict(validated_projection)
         if center_latitude is not None and center_longitude is not None:
             latitude = item.get("latitude")
             longitude = item.get("longitude")
@@ -485,8 +659,8 @@ def find_published_projection(
             if radius_m is not None and distance > radius_m:
                 continue
             item["distance_m"] = round(distance, 1)
-        if evaluated_at is not None:
-            item["publication_verified_at"] = evaluated_at.isoformat()
+        if row.evaluated_at is not None:
+            item["publication_verified_at"] = row.evaluated_at.isoformat()
         publications.append(item)
     publications.sort(
         key=lambda item: (

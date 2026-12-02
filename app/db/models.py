@@ -521,6 +521,7 @@ from .models_promotion import (  # noqa: F401
     PromotionScope,
     PromotionStoreRule,
     PublicationRecord,
+    StoreDisplayState,
     StorePromotion,
     ValidationResult,
 )

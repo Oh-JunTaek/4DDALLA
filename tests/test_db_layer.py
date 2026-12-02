@@ -136,7 +136,8 @@ _CONTENT_TABLES = frozenset(
         "error_events",
     }
 )
-# P2-ENGINE 007 promotion/publication tables.
+# P2-ENGINE 007 promotion/publication tables; 008 adds current publication
+# authority state (display state, cancellation timestamp, current-record index).
 _PROMOTION_TABLES = frozenset(
     {
         "promotions",
@@ -149,6 +150,7 @@ _PROMOTION_TABLES = frozenset(
         "validation_results",
         "store_promotions",
         "publication_records",
+        "store_display_state",
     }
 )
 # Every table owned by the current head.
@@ -732,16 +734,17 @@ def _isolated_roundtrip(database_url: str, monkeypatch: pytest.MonkeyPatch) -> s
         config = Config(str(PROJECT_ROOT / "alembic.ini"))
         # phased verification against the released chain: 001 creates the
         # verification probe; 002 drops it and creates the six domain tables;
-        # 003 (P2-STORE-05) adds the governance/storage tables; 004 adds the
-        # nullable observation-detail columns; 005 makes the policy-purpose
-        # natural key composite (policy_id, purpose); the 001 downgrade restores
-        # the probe shape (schema only, no row recovery)
+        # 004 adds the nullable observation-detail columns; 005 makes the
+        # policy-purpose natural key composite (policy_id, purpose); 006 adds
+        # content/extraction/queue tables; 007 adds promotion/publication tables;
+        # 008 adds authoritative display state and the current-record index.
+        # The 001 downgrade restores the probe shape (schema only, no row recovery).
         command.upgrade(config, "001")
         state = _isolated_schema_state(target_url)
         assert state == (True, frozenset(), "001", frozenset())
         command.upgrade(config, "head")
         state = _isolated_schema_state(target_url)
-        assert state == (False, _DOMAIN_TABLES, "007", _GOVERNANCE_TABLES)
+        assert state == (False, _DOMAIN_TABLES, "008", _GOVERNANCE_TABLES)
         assert _DOMAIN_TABLES | _GOVERNANCE_TABLES | _ALL_EXTENSION_TABLES <= set(
             inspect(create_db_engine(target_url)).get_table_names()
         )
@@ -756,7 +759,7 @@ def _isolated_roundtrip(database_url: str, monkeypatch: pytest.MonkeyPatch) -> s
         assert _isolated_schema_state(target_url) == (
             False,
             _DOMAIN_TABLES,
-            "007",
+            "008",
             _GOVERNANCE_TABLES,
         )
         assert _DOMAIN_TABLES | _GOVERNANCE_TABLES | _ALL_EXTENSION_TABLES <= set(

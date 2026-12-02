@@ -193,6 +193,37 @@ def test_manual_confirmation_can_supply_the_missing_inclusion_fact() -> None:
     }
 
 
+def test_independent_store_requires_an_explicit_official_source_link() -> None:
+    candidate = _candidate()
+    candidate.brand_id = None
+    without_link = StorePromotionMatcher().match(
+        candidate,
+        _validation(candidate),
+        StoreIdentityEvidence(
+            store_id=uuid4(),
+            display_name="Independent Store",
+            brand_id=None,
+            identity_verified=True,
+        ),
+    )
+    assert without_link.status is StoreApplicabilityStatus.UNCERTAIN
+    assert "matching.brand_identity_unverified" in without_link.reason_codes
+
+    with_link = StorePromotionMatcher().match(
+        candidate,
+        _validation(candidate),
+        StoreIdentityEvidence(
+            store_id=uuid4(),
+            display_name="Independent Store",
+            brand_id=None,
+            identity_verified=True,
+            direct_store_identity_verified=True,
+            evidence_refs=("source-store-link",),
+        ),
+    )
+    assert with_link.status is StoreApplicabilityStatus.CONFIRMED
+
+
 def test_manual_confirmation_without_evidence_leaves_uncertainty() -> None:
     candidate = _candidate(scope_type=PromotionScopeType.SELECTED_STORES)
     result = StorePromotionMatcher().match(

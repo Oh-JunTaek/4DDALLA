@@ -45,6 +45,11 @@ _TIME_WINDOW_RANGE_RE = re.compile(
 )
 
 
+def time_windows_are_unresolved(time_windows: tuple[str, ...]) -> bool:
+    """Whether a declared window lacks a parseable HH:MM range."""
+    return any(not _TIME_WINDOW_RANGE_RE.search(window) for window in time_windows)
+
+
 class PublicationPermission(StrEnum):
     GRANTED = "GRANTED"
     NOT_GRANTED = "NOT_GRANTED"
@@ -315,4 +320,4 @@ class PublicationService:
     @staticmethod
     def _unresolved_time_windows(time_windows: tuple[str, ...]) -> bool:
         """A window without a parseable clock range cannot be treated as open."""
-        return any(not _TIME_WINDOW_RANGE_RE.search(window) for window in time_windows)
+        return time_windows_are_unresolved(time_windows)

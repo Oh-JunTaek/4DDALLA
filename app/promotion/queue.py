@@ -99,6 +99,11 @@ class JobQueue:
                         and models.CollectionJob.lease_expires_at <= current
                     ),
                 ),
+                models.CollectionJob.attempt_count < self._max_attempts,
+                or_(
+                    models.CollectionJob.next_attempt_at.is_(None),
+                    models.CollectionJob.next_attempt_at <= current,
+                ),
             )
             .order_by(models.CollectionJob.available_at)
             .with_for_update(skip_locked=True)
@@ -132,9 +137,15 @@ class JobQueue:
             idempotency_key=job.idempotency_key,
         )
 
-    def succeed(self, job_id: UUID, worker_id: str) -> None:
+    def succeed(
+        self,
+        job_id: UUID,
+        worker_id: str,
+        *,
+        expected_attempt: int | None = None,
+    ) -> None:
         job = self._session.get(models.CollectionJob, job_id)
-        if job is None or job.lease_owner != worker_id:
+        if not self._owns(job, worker_id, expected_attempt):
             return
         self._finish(job, "SUCCEEDED", None)
 
@@ -145,9 +156,10 @@ class JobQueue:
         error_code: str,
         *,
         retryable: bool,
+        expected_attempt: int | None = None,
     ) -> None:
         job = self._session.get(models.CollectionJob, job_id)
-        if job is None or job.lease_owner != worker_id:
+        if not self._owns(job, worker_id, expected_attempt):
             return
         if retryable and job.attempt_count < self._max_attempts:
             self._finish(job, "RETRY_WAIT", error_code)
@@ -159,12 +171,55 @@ class JobQueue:
         self._finish(job, "FAILED", error_code)
 
     def block_for_permission(
-        self, job_id: UUID, worker_id: str, error_code: str
+        self,
+        job_id: UUID,
+        worker_id: str,
+        error_code: str,
+        *,
+        expected_attempt: int | None = None,
     ) -> None:
         job = self._session.get(models.CollectionJob, job_id)
-        if job is None or job.lease_owner != worker_id:
+        if not self._owns(job, worker_id, expected_attempt):
             return
         self._finish(job, "PERMISSION_BLOCKED", error_code)
+
+    def renew_lease(
+        self,
+        job_id: UUID,
+        worker_id: str,
+        *,
+        lease_seconds: int | None = None,
+        expected_attempt: int | None = None,
+        now: datetime | None = None,
+    ) -> datetime | None:
+        """Extend an unexpired lease; returns the new expiry or None."""
+        job = self._session.get(models.CollectionJob, job_id)
+        if not self._owns(job, worker_id, expected_attempt, now=now):
+            return None
+        seconds = lease_seconds if lease_seconds is not None else self._lease_seconds
+        if isinstance(seconds, bool) or not isinstance(seconds, int) or seconds <= 0:
+            raise ValueError("lease_seconds must be a positive int")
+        job.lease_expires_at = _aware(now) + timedelta(seconds=seconds)
+        self._session.flush()
+        return job.lease_expires_at
+
+    def _owns(
+        self,
+        job: models.CollectionJob | None,
+        worker_id: str,
+        expected_attempt: int | None = None,
+        *,
+        now: datetime | None = None,
+    ) -> bool:
+        if job is None or job.status != "RUNNING" or job.lease_owner != worker_id:
+            return False
+        if expected_attempt is not None and expected_attempt != job.attempt_count:
+            return False
+        current = _aware(now)
+        lease = job.lease_expires_at
+        if lease is None or lease.tzinfo is None or lease.utcoffset() is None:
+            return False
+        return not lease <= current
 
     def _finish(
         self, job: models.CollectionJob, status: str, error_code: str | None
