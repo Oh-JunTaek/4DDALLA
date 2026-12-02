@@ -53,12 +53,14 @@
 - **입력:** 매장/브랜드 내부 ID, 사용 권한이 확보된 상호/주소 등, 기존 공식 링크, 검색 예산.
 - **출력:** 후보 URL, 공식성 증거 및 SourceIdentityStatus, CollectionPermissionStatus, 검수 필요 여부.
 - **규칙:** 검색 순위/이름 유사도/LLM 자신감만으로 공식 판정 금지. 동명 매장 충돌 검증. 이용자 후기 단서만 활용. 권한이 `ALLOWED`가 아니면 자동 수집 금지. URL 안전성 검사.
+- **구현 메모(2026-12-02):** `SourceCandidate`의 `discovered_by_provider_id`·`channel_hint`는 발견 계보와 제공자 힌트일 뿐, 공식성/채널 판정을 변경하지 않는다. 후보 단계의 검색 공급자 신분은 계속 `source_identity_status`로 별도 보존한다.
 
 ## 5. SourceMonitor
 
 - **입력:** VERIFIED 채널, ALLOWED 수집 방식, checkpoint, 요청 상한.
 - **출력:** NEW/UPDATED/ASSET_UPDATED/MISSING_FROM_LIST/UNAVAILABLE 관측, checkpoint 후보, 오류, 분석 필요 여부.
 - **규칙:** 목록 사라짐≠행사 종료. HTML 정규화 및 본문·이미지 지문 별도. 변경 없음이면 OCR/LLM 재호출 금지(명시적 모델 재평가는 예외). 데이터 저장+후속 작업 생성과 checkpoint 커밋 원자화. HTTP 429/Retry-After 및 접근 정책 준수.
+- **구현 메모(2026-12-02):** SourceMonitor의 입력·출력은 위의 기존 공통 상태(`ExecutionStatus`, `MonitorChangeType`, `SourceIdentityStatus`, `CollectionPermissionStatus`)를 재사용한다. 수집 전에 `VERIFIED`·`ALLOWED`·URL 안전성·허용 method·양수 예산을 모두 요구하고, `FAILED`를 `MISSING_FROM_LIST`나 `UNAVAILABLE`로 자동 승격하지 않는다. 합성 transport로만 검증된 이 단계는 자체 영구 저장을 도입하지 않으며, 운영 지속성을 위한 새 스키마는 별도 승인 사항이다.
 
 ## 6. PromotionExtractor
 
