@@ -134,7 +134,9 @@ def process_collection_job(
                 max_bytes=max_content_bytes,
             )
         )
-        engine = monitor or SourceMonitor(fetcher)  # type: ignore[arg-type]
+        engine = monitor or SourceMonitor(  # type: ignore[arg-type]
+            fetcher, max_content_bytes=max_content_bytes
+        )
         result = engine.observe_response(
             observation,
             response,
