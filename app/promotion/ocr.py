@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import subprocess
+import tempfile
 from collections.abc import Callable
 
 from app.discovery.providers import ProviderExecutionError
@@ -17,10 +19,14 @@ Runner = Callable[..., subprocess.CompletedProcess[bytes]]
 
 def _parse_tsv(output: bytes, image_id: str) -> tuple[OcrFragment, ...]:
     """Group line-level TSV rows into OCR fragments with bboxes."""
+    if output.startswith(b"\xff\xfe"):
+        text = output.decode("utf-16", errors="replace")
+    else:
+        text = output.decode("utf-8", errors="replace")
     grouped: dict[
         tuple[int, int, int, int], list[tuple[int, int, int, int, float, str]]
     ] = {}
-    for raw_line in output.decode("utf-8", errors="replace").splitlines():
+    for raw_line in text.splitlines():
         fields = raw_line.split("\t")
         if len(fields) < 12 or fields[0] != "5":
             continue
@@ -77,11 +83,17 @@ class TesseractOcrProvider:
         *,
         executable: str = "tesseract",
         timeout: float = 30.0,
+        language: str = "kor+eng",
+        tessdata_prefix: str | None = None,
+        psm: int = 6,
         runner: Runner | None = None,
     ) -> None:
         self._assets = asset_store
         self._executable = executable
         self._timeout = timeout
+        self._language = language
+        self._tessdata_prefix = tessdata_prefix
+        self._psm = psm
         self._runner = runner or subprocess.run
 
     def recognize(self, image: ContentImage) -> OcrResult:
@@ -93,34 +105,68 @@ class TesseractOcrProvider:
                 provider_id=self.provider_id,
                 error_code="extraction.ocr_hash_mismatch",
             )
+
+        temp_path: str | None = None
         try:
-            completed = self._runner(
-                [
-                    self._executable,
-                    "stdin",
-                    "stdout",
-                    "--psm",
-                    "6",
-                    "tsv",
-                ],
-                input=data,
-                capture_output=True,
-                timeout=self._timeout,
-                check=False,
+            handle = tempfile.NamedTemporaryFile(  # noqa: SIM115
+                prefix="4ddalla-ocr-",
+                suffix=".png",
+                delete=False,
             )
-        except FileNotFoundError as exc:
-            raise ProviderExecutionError(
-                "OCR executable is not installed",
-                provider_id=self.provider_id,
-                error_code="extraction.ocr_unavailable",
-            ) from exc
-        except (OSError, subprocess.SubprocessError) as exc:
-            raise ProviderExecutionError(
-                "OCR process failed",
-                provider_id=self.provider_id,
-                error_code="extraction.ocr_unavailable",
-                retryable=False,
-            ) from exc
+            try:
+                handle.write(data)
+                handle.flush()
+                temp_path = handle.name
+            finally:
+                handle.close()
+            command = [
+                self._executable,
+                temp_path,
+                "stdout",
+                "-l",
+                self._language,
+                "--psm",
+                str(self._psm),
+                "tsv",
+            ]
+            env = dict(os.environ)
+            if self._tessdata_prefix:
+                env["TESSDATA_PREFIX"] = self._tessdata_prefix
+            try:
+                completed = self._runner(
+                    command,
+                    capture_output=True,
+                    timeout=self._timeout,
+                    check=False,
+                    env=env,
+                )
+            except TimeoutError as exc:
+                raise ProviderExecutionError(
+                    "OCR process timed out",
+                    provider_id=self.provider_id,
+                    error_code="extraction.ocr_timeout",
+                    retryable=False,
+                ) from exc
+            except FileNotFoundError as exc:
+                raise ProviderExecutionError(
+                    "OCR executable is not installed",
+                    provider_id=self.provider_id,
+                    error_code="extraction.ocr_unavailable",
+                ) from exc
+            except (OSError, subprocess.SubprocessError) as exc:
+                raise ProviderExecutionError(
+                    "OCR process failed",
+                    provider_id=self.provider_id,
+                    error_code="extraction.ocr_unavailable",
+                    retryable=False,
+                ) from exc
+        finally:
+            if temp_path:
+                try:
+                    os.unlink(temp_path)
+                except OSError:
+                    pass
+
         if completed.returncode != 0:
             raise ProviderExecutionError(
                 "OCR process returned a non-zero status",

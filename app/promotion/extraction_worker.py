@@ -12,9 +12,10 @@ from collections.abc import Mapping
 from datetime import UTC, datetime
 from uuid import UUID
 
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.contracts.enums import ExecutionStatus
+from app.contracts.enums import ExecutionStatus, PolicyPurpose
 from app.db import models
 from app.discovery.providers import ProviderExecutionError
 from app.promotion.extraction import PromotionExtractionResult, PromotionExtractor
@@ -108,24 +109,64 @@ def process_extraction_job(
         )
         return None
 
-    persistence = PromotionPersistence(session)
-    persistence.record_extraction(
-        result,
-        content_version_id=content_version_id,
-    )
+    # The lease may have expired while the model was running; never persist an
+    # output after the worker lost ownership of the job.
+    if not queue.is_owned(job_id, worker_id, expected_attempt=job.attempt_count):
+        return None
 
-    if validator is not None and result.execution_status is ExecutionStatus.SUCCESS:
-        for candidate in result.candidates:
-            validation = validator.validate(
-                candidate,
-                evidence,
-                ocr_results=result.ocr_results,
-            )
-            persistence.create_promotion_revision(
-                candidate,
-                validation,
-                content_version_id=content_version_id,
-            )
+    # Re-check the latest purpose decision rather than the snapshot embedded in
+    # the content version.  A revocation made while the model was running must
+    # prevent both storage and any later publication.
+    latest_grant = session.scalar(
+        select(models.SourceAccessGrant)
+        .where(
+            models.SourceAccessGrant.source_id == evidence.source_id,
+            models.SourceAccessGrant.purpose == PolicyPurpose.PROCESSING.value,
+            models.SourceAccessGrant.decided_at <= datetime.now(UTC),
+        )
+        .order_by(
+            models.SourceAccessGrant.decided_at.desc(),
+            models.SourceAccessGrant.id.desc(),
+        )
+    )
+    if latest_grant is None or not latest_grant.allowed:
+        queue.fail(
+            job_id,
+            worker_id,
+            "policy.processing_permission_revoked",
+            retryable=False,
+            expected_attempt=job.attempt_count,
+        )
+        return None
+
+    persistence = PromotionPersistence(session)
+    try:
+        persistence.record_extraction(
+            result,
+            content_version_id=content_version_id,
+            replace_failed=result.execution_status is ExecutionStatus.SUCCESS,
+        )
+        if validator is not None and result.execution_status is ExecutionStatus.SUCCESS:
+            for candidate in result.candidates:
+                validation = validator.validate(
+                    candidate,
+                    evidence,
+                    ocr_results=result.ocr_results,
+                )
+                persistence.create_promotion_revision(
+                    candidate,
+                    validation,
+                    content_version_id=content_version_id,
+                )
+    except Exception:  # noqa: BLE001 - never leave a half-committed success pending
+        queue.fail(
+            job_id,
+            worker_id,
+            "policy.persistence_failed",
+            retryable=False,
+            expected_attempt=job.attempt_count,
+        )
+        return None
 
     if result.execution_status is ExecutionStatus.RESTRICTED:
         queue.block_for_permission(

@@ -135,7 +135,7 @@ class PostgresContentRepository:
         evidence = ContentEvidence(
             content_id=version.id,
             version_number=version.version_number,
-            source_id=source.id,
+            source_id=source.source_id,
             url=source.canonical_url,
             content_hash=version.content_hash,
             observed_at=version.observed_at,
@@ -292,9 +292,11 @@ class PromotionPersistence:
         result: PromotionExtractionResult,
         *,
         content_version_id: UUID,
+        replace_failed: bool = False,
     ) -> StoredExtraction:
         existing = self._session.scalar(
-            select(models.ExtractionRun).where(
+            select(models.ExtractionRun)
+            .where(
                 models.ExtractionRun.input_content_version_id == content_version_id,
                 models.ExtractionRun.content_hash == result.content_hash,
                 models.ExtractionRun.extractor_version == result.extractor_version,
@@ -302,7 +304,16 @@ class PromotionPersistence:
                 models.ExtractionRun.model_id == result.model_id,
                 models.ExtractionRun.model_version == result.model_version,
             )
+            .order_by(models.ExtractionRun.finished_at.desc())
         )
+        if (
+            existing is not None
+            and replace_failed
+            and existing.execution_status in {"FAILED", "RESTRICTED"}
+        ):
+            # A failed attempt must not become a permanent idempotency hit for a
+            # later successful retry (the first run's receipt remains immutable).
+            existing = None
         if existing is not None:
             candidates = tuple(
                 self._session.scalars(

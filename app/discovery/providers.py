@@ -83,6 +83,7 @@ class ProviderExecutionError(RuntimeError):
         error_code: str = "provider_error",
         retryable: bool = False,
         http_status: int | None = None,
+        diagnostics: dict[str, object] | None = None,
     ) -> None:
         super().__init__(message)
         self.provider_id = provider_id
@@ -91,6 +92,10 @@ class ProviderExecutionError(RuntimeError):
         #: Structured HTTP status when the final failure came from an HTTP
         #: response; None for transport-level failures. Never a response body.
         self.http_status = http_status
+        #: Non-identifying counters (elapsed seconds, token counts, finish
+        #: reason).  Operators may correlate failures with these values; raw
+        #: responses and endpoints are intentionally excluded.
+        self.diagnostics = dict(diagnostics) if diagnostics else None
 
 
 @runtime_checkable

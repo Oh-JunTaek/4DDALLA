@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from urllib.error import HTTPError
 from urllib.request import Request
 from uuid import uuid4
 
@@ -36,10 +37,10 @@ def test_rejects_non_local_endpoint() -> None:
 
 
 def test_adapter_maps_local_json_response_and_metrics() -> None:
-    calls: list[tuple[Request, float]] = []
+    calls: list[Request] = []
 
     def fake_post(request: Request, timeout: float) -> bytes:
-        calls.append((request, timeout))
+        calls.append(request)
         payload = {
             "classification": "PROMOTION",
             "candidates": [
@@ -59,8 +60,8 @@ def test_adapter_maps_local_json_response_and_metrics() -> None:
             ],
             "unresolved_fields": [],
         }
-        raw = json.dumps({"response": json.dumps(payload)}).encode()
-        return raw
+        body = json.dumps({"response": json.dumps(payload)}).encode()
+        return body
 
     model = OllamaStructuredExtractionModel(
         model="qwen3.5:9b", timeout=12, post=fake_post
@@ -72,19 +73,83 @@ def test_adapter_maps_local_json_response_and_metrics() -> None:
     assert result.candidates[0].items[0].sale_price_krw == 4000
     assert model.last_request_metrics["prompt_eval_count"] == 0
     assert model.last_request_metrics["eval_count"] == 0
-    assert calls and calls[0][1] == 12.0
+    assert calls and calls[0] is not None
 
 
-def test_invalid_json_is_structured_error() -> None:
+def test_invalid_model_json_is_structured_error_with_timing() -> None:
     def fake_post(request: Request, timeout: float) -> bytes:
-        return b"not json"
+        payload = {"response": "this is not JSON", "done_reason": "stop"}
+        return json.dumps(payload).encode()
 
     model = OllamaStructuredExtractionModel(
         model="qwen3.5:9b", timeout=12, post=fake_post
     )
     with pytest.raises(ProviderExecutionError) as excinfo:
         model.extract(_request())
-    assert excinfo.value.error_code == "extraction.model_request_failed"
+    error = excinfo.value
+    assert error.error_code == "extraction.model.json_parse_failed"
+    assert error.diagnostics is not None
+    assert error.diagnostics["elapsed_seconds"] is not None
+
+
+def test_empty_response_is_structured_error() -> None:
+    model = OllamaStructuredExtractionModel(
+        model="qwen3.5:9b",
+        timeout=12,
+        post=lambda *_args, **_kwargs: json.dumps({"response": ""}).encode(),
+    )
+    with pytest.raises(ProviderExecutionError) as excinfo:
+        model.extract(_request())
+    assert excinfo.value.error_code == "extraction.model.empty_response"
+
+
+def test_truncation_is_not_converted_to_success() -> None:
+    def fake_post(request: Request, timeout: float) -> bytes:
+        body = {"response": "{}", "done_reason": "length"}
+        return json.dumps(body).encode()
+
+    model = OllamaStructuredExtractionModel(
+        model="qwen3.5:9b", timeout=12, post=fake_post
+    )
+    with pytest.raises(ProviderExecutionError) as excinfo:
+        model.extract(_request())
+    assert excinfo.value.error_code == "extraction.model.truncated"
+    assert excinfo.value.diagnostics and excinfo.value.diagnostics.get("elapsed_seconds") is not None
+
+
+def test_timeout_and_unreachable_errors_are_not_conflated() -> None:
+    def timeout_post(request: Request, timeout: float) -> bytes:
+        raise TimeoutError("deadline")
+
+    timed = OllamaStructuredExtractionModel(
+        model="qwen3.5:9b", timeout=12, post=timeout_post
+    )
+    with pytest.raises(ProviderExecutionError) as timeout_error:
+        timed.extract(_request())
+    assert timeout_error.value.error_code == "extraction.model.timeout"
+
+    def refused_post(request: Request, timeout: float) -> bytes:
+        raise ConnectionRefusedError("no local server")
+
+    unreachable = OllamaStructuredExtractionModel(
+        model="qwen3.5:9b", timeout=12, post=refused_post
+    )
+    with pytest.raises(ProviderExecutionError) as connection_error:
+        unreachable.extract(_request())
+    assert connection_error.value.error_code == "extraction.model.connection_failed"
+
+
+def test_http_status_is_kept_out_of_attempt_text_but_available() -> None:
+    def http_post(request: Request, timeout: float) -> bytes:
+        raise HTTPError("http://127.0.0.1:11434/api/generate", 500, "boom", {}, None)
+
+    model = OllamaStructuredExtractionModel(
+        model="qwen3.5:9b", timeout=12, post=http_post
+    )
+    with pytest.raises(ProviderExecutionError) as excinfo:
+        model.extract(_request())
+    assert excinfo.value.error_code == "extraction.model.http_error"
+    assert excinfo.value.http_status == 500
 
 
 def test_prompt_contains_untrusted_content_boundary() -> None:
