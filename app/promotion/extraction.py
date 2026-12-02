@@ -14,17 +14,20 @@ from __future__ import annotations
 
 import hashlib
 import json
+from dataclasses import dataclass
 from datetime import UTC, datetime
+from enum import StrEnum
 from typing import Protocol, runtime_checkable
 from uuid import UUID, uuid4
 
-from pydantic import Field, model_validator
+from pydantic import Field
 
 from app.contracts.enums import (
     CollectionPermissionStatus,
     ContentClassification,
     ErrorSeverity,
     ExecutionStatus,
+    PolicyPurpose,
     SourceIdentityStatus,
 )
 from app.contracts.envelope import ContractModel, ExecutionIssue
@@ -32,6 +35,7 @@ from app.discovery.providers import ProviderExecutionError
 from app.discovery.source_monitor import normalize_html, normalize_text
 
 from .content import (
+    ContentAccessGrant,
     ContentBlockKind,
     ContentImage,
     ContentIntegrityError,
@@ -39,6 +43,8 @@ from .content import (
     verify_content_integrity,
 )
 from .contracts import (
+    OcrFragment,  # noqa: F401 - compatibility re-export
+    OcrResult,
     PromotionCandidate,
     PromotionCandidateDraft,
     PromotionExtractionResult,
@@ -49,11 +55,69 @@ MODULE = "promotion_extraction"
 ISSUE_SOURCE_IDENTITY_UNVERIFIED = "extraction.source_identity_unverified"
 ISSUE_COLLECTION_PERMISSION = "extraction.collection_permission"
 ISSUE_PROCESSING_PERMISSION = "extraction.processing_permission"
+ISSUE_EXTERNAL_AI_TRANSFER = "extraction.external_ai_transfer_missing"
+ISSUE_PROCESSING_PREFLIGHT = "extraction.processing_preflight_denied"
 ISSUE_EVIDENCE_INTEGRITY = "extraction.evidence_integrity"
 ISSUE_CONTENT_UNAVAILABLE = "extraction.content_unavailable"
 ISSUE_PROVIDER_ERROR = "extraction.provider_error"
 ISSUE_UNEXPECTED = "extraction.unexpected_error"
 ISSUE_OCR_FAILED = "extraction.ocr_unavailable"
+ISSUE_OCR_MISMATCHED_IMAGE = "extraction.ocr_image_mismatch"
+ISSUE_OCR_MISMATCHED_HASH = "extraction.ocr_hash_mismatch"
+ISSUE_OCR_EMPTY = "extraction.ocr_empty_result"
+ISSUE_OCR_LOW_CONFIDENCE = "extraction.ocr_low_confidence"
+ISSUE_EMPTY_CONTENT = "extraction.normalized_content_empty"
+ISSUE_MODEL_RESPONSE_INVALID = "extraction.model_response_invalid"
+
+
+class ProcessingExecutionMode(StrEnum):
+    """Whether a provider runs locally or sends data across an external boundary."""
+
+    LOCAL = "LOCAL"
+    EXTERNAL = "EXTERNAL"
+
+
+@dataclass(frozen=True, slots=True)
+class GrantProcessingPreflight:
+    """Default permission adapter for processors.
+
+    It keeps the existing PROCESSING gate and adds the separate
+    EXTERNAL_AI_TRANSFER purpose whenever a provider is not local.  A custom
+    preflight can implement the same protocol; results are returned as an issue
+    code (or ``None``) so this module does not decide policy prose itself.
+    """
+
+    grant: ContentAccessGrant
+
+    def authorize(
+        self,
+        *,
+        provider_id: str,
+        execution_mode: ProcessingExecutionMode,
+        purposes: tuple[PolicyPurpose, ...],
+    ) -> str | None:
+        if PolicyPurpose.PROCESSING not in purposes:
+            return ISSUE_PROCESSING_PERMISSION
+        if execution_mode is ProcessingExecutionMode.EXTERNAL and (
+            PolicyPurpose.EXTERNAL_AI_TRANSFER not in purposes
+        ):
+            return ISSUE_EXTERNAL_AI_TRANSFER
+        return None
+
+
+@runtime_checkable
+class ProcessingPreflight(Protocol):
+    """A pre-call authority check for a model or OCR provider."""
+
+    def authorize(
+        self,
+        *,
+        provider_id: str,
+        execution_mode: ProcessingExecutionMode,
+        purposes: tuple[PolicyPurpose, ...],
+    ) -> str | None:
+        """Return an issue code for a denial, or ``None`` when allowed."""
+        raise NotImplementedError
 
 
 class TextExtractor(Protocol):
@@ -74,37 +138,6 @@ class MarkupTextExtractor:
 
     def extract_text(self, text: str) -> str:
         return normalize_text(text)
-
-
-class OcrFragment(ContractModel):
-    """A recognised image region with a confidence, not an OCR verdict."""
-
-    text: str = Field(min_length=1)
-    confidence: float = Field(ge=0.0, le=1.0)
-    bbox: tuple[float, float, float, float] | None = None
-    polygon: tuple[tuple[float, float], ...] = ()
-
-    @model_validator(mode="after")
-    def _coordinate_requirement(self) -> OcrFragment:
-        if self.bbox is None and not self.polygon:
-            raise ValueError("an OCR fragment needs a bbox or a polygon")
-        if self.bbox is not None:
-            left, top, right, bottom = self.bbox
-            if right < left or bottom < top:
-                raise ValueError("bbox must have non-negative width and height")
-        if self.polygon and len(self.polygon) < 3:
-            raise ValueError("polygon needs at least three points")
-        return self
-
-
-class OcrResult(ContractModel):
-    """The output of one OCR provider for one image."""
-
-    image_id: str
-    image_hash: str | None = None
-    fragments: tuple[OcrFragment, ...] = ()
-    model_id: str | None = None
-    model_version: str | None = None
 
 
 @runtime_checkable
@@ -247,12 +280,45 @@ class PromotionExtractor:
         extractor_version: str = "1.0.0",
         text_extractor: TextExtractor | None = None,
         ocr_provider: OcrProvider | None = None,
+        model_processing_mode: ProcessingExecutionMode = ProcessingExecutionMode.LOCAL,
+        ocr_processing_mode: ProcessingExecutionMode = ProcessingExecutionMode.LOCAL,
+        processing_preflight: ProcessingPreflight | None = None,
+        ocr_min_confidence: float = 0.5,
     ) -> None:
+        if not 0.0 <= ocr_min_confidence <= 1.0:
+            raise ValueError("ocr_min_confidence must be between zero and one")
+        if not isinstance(model_processing_mode, ProcessingExecutionMode):
+            raise TypeError("unknown model processing mode")
+        if not isinstance(ocr_processing_mode, ProcessingExecutionMode):
+            raise TypeError("unknown OCR processing mode")
         self._repository = repository
         self._model = extraction_model
         self._extractor_version = extractor_version
         self._text = text_extractor or MarkupTextExtractor()
         self._ocr = ocr_provider
+        self._model_processing_mode = model_processing_mode
+        self._ocr_processing_mode = ocr_processing_mode
+        self._preflight = processing_preflight
+        self._ocr_min_confidence = ocr_min_confidence
+
+    def _processing_issue(
+        self,
+        provider_id: str,
+        mode: ProcessingExecutionMode,
+        access: ContentAccessGrant,
+    ) -> str | None:
+        if self._preflight is not None:
+            return self._preflight.authorize(
+                provider_id=provider_id,
+                execution_mode=mode,
+                purposes=access.permitted_purposes,
+            )
+        if (
+            mode is ProcessingExecutionMode.EXTERNAL
+            and PolicyPurpose.EXTERNAL_AI_TRANSFER not in access.permitted_purposes
+        ):
+            return ISSUE_EXTERNAL_AI_TRANSFER
+        return None
 
     def execute(
         self,
@@ -348,6 +414,21 @@ class PromotionExtractor:
                     reason="the current policy does not grant PROCESSING",
                 )
             )
+        model_authorization = self._processing_issue(
+            self._model.provider_id,
+            self._model_processing_mode,
+            access,
+        )
+        if model_authorization is not None:
+            gate_issues.append(
+                _issue(
+                    model_authorization,
+                    run_id=run_id,
+                    job_id=job_id,
+                    reason="the model provider was not authorized for this payload",
+                    retryable=False,
+                )
+            )
         if gate_issues:
             return PromotionExtractionResult(
                 **base,
@@ -375,21 +456,43 @@ class PromotionExtractor:
                 execution_status=ExecutionStatus.FAILED,
             )
 
-        segments = [
-            ExtractionSegment(
-                block_id=block.block_id,
-                kind=block.kind,
-                text=self._text.extract_html(block.text)
-                if block.kind is ContentBlockKind.HTML
-                else self._text.extract_text(block.text),
+        segments: list[ExtractionSegment] = []
+        for block in evidence.blocks:
+            try:
+                text = (
+                    self._text.extract_html(block.text)
+                    if block.kind is ContentBlockKind.HTML
+                    else self._text.extract_text(block.text)
+                )
+            except (ValueError, TypeError):
+                continue
+            if not isinstance(text, str) or not text.strip():
+                continue
+            segments.append(
+                ExtractionSegment(block_id=block.block_id, kind=block.kind, text=text)
             )
-            for block in evidence.blocks
-        ]
+
         # OCR is deliberately optional: a page may contain no image, and a
         # failed OCR route must not erase otherwise valid text evidence.
         ocr_errors: list[ExecutionIssue] = []
+        ocr_results: list[OcrResult] = []
+        low_confidence_fields: set[str] = set()
         if self._ocr is not None:
             for image in evidence.images:
+                if self._processing_issue(
+                    self._ocr.provider_id,
+                    self._ocr_processing_mode,
+                    evidence.access,
+                ):
+                    ocr_errors.append(
+                        _issue(
+                            ISSUE_PROCESSING_PREFLIGHT,
+                            run_id=run_id,
+                            job_id=job_id,
+                            reason="the OCR provider was not authorized for this payload",
+                        )
+                    )
+                    continue
                 try:
                     ocr_result = self._ocr.recognize(image)
                 except ProviderExecutionError as exc:
@@ -403,6 +506,54 @@ class PromotionExtractor:
                         )
                     )
                     continue
+                if ocr_result.image_id != image.image_id:
+                    ocr_errors.append(
+                        _issue(
+                            ISSUE_OCR_MISMATCHED_IMAGE,
+                            run_id=run_id,
+                            job_id=job_id,
+                            reason="OCR returned evidence for a different image",
+                        )
+                    )
+                    continue
+                if (
+                    ocr_result.image_hash is not None
+                    and ocr_result.image_hash != image.sha256
+                ):
+                    ocr_errors.append(
+                        _issue(
+                            ISSUE_OCR_MISMATCHED_HASH,
+                            run_id=run_id,
+                            job_id=job_id,
+                            reason="OCR evidence does not bind to the supplied image hash",
+                        )
+                    )
+                    continue
+                if not ocr_result.fragments:
+                    ocr_errors.append(
+                        _issue(
+                            ISSUE_OCR_EMPTY,
+                            run_id=run_id,
+                            job_id=job_id,
+                            reason="OCR returned no readable fragments for this image",
+                        )
+                    )
+                    continue
+                if any(
+                    fragment.confidence < self._ocr_min_confidence
+                    for fragment in ocr_result.fragments
+                ):
+                    low_confidence_fields.add("ocr.low_confidence")
+                    ocr_errors.append(
+                        _issue(
+                            ISSUE_OCR_LOW_CONFIDENCE,
+                            run_id=run_id,
+                            job_id=job_id,
+                            reason="OCR fragments below the configured confidence floor",
+                            severity=ErrorSeverity.LOW,
+                        )
+                    )
+                ocr_results.append(ocr_result)
                 segments.extend(
                     ExtractionSegment(
                         block_id=f"ocr:{ocr_result.image_id}",
@@ -410,17 +561,53 @@ class PromotionExtractor:
                         text=fragment.text,
                     )
                     for fragment in ocr_result.fragments
+                    if fragment.text.strip()
                 )
+
+        if not segments:
+            return PromotionExtractionResult(
+                **base,
+                content_hash=evidence.content_hash,
+                classification=ContentClassification.UNDETERMINED,
+                issues=[
+                    _issue(
+                        ISSUE_EMPTY_CONTENT,
+                        run_id=run_id,
+                        job_id=job_id,
+                        reason="all normalized text and OCR segments were empty",
+                    ),
+                    *ocr_errors,
+                ],
+                ocr_results=tuple(ocr_results),
+                execution_status=ExecutionStatus.FAILED,
+            )
 
         request = ExtractionModelRequest(
             content_id=content_id,
             content_hash=evidence.content_hash,
             schema_version="1.0",
-            segments=segments,
+            segments=tuple(segments),
             image_ids=tuple(image.image_id for image in evidence.images),
         )
         try:
             response = self._model.extract(request)
+            if not isinstance(response, ExtractionModelResponse):
+                return PromotionExtractionResult(
+                    **base,
+                    content_hash=evidence.content_hash,
+                    classification=ContentClassification.UNDETERMINED,
+                    issues=[
+                        _issue(
+                            ISSUE_MODEL_RESPONSE_INVALID,
+                            run_id=run_id,
+                            job_id=job_id,
+                            reason="extraction provider returned an incompatible response",
+                        ),
+                        *ocr_errors,
+                    ],
+                    ocr_results=tuple(ocr_results),
+                    execution_status=ExecutionStatus.FAILED,
+                )
         except ProviderExecutionError as exc:
             return PromotionExtractionResult(
                 **base,
@@ -436,6 +623,7 @@ class PromotionExtractor:
                     )
                 ]
                 + ocr_errors,
+                ocr_results=tuple(ocr_results),
                 execution_status=ExecutionStatus.FAILED,
             )
         except Exception:  # noqa: BLE001 - bounded provider boundary
@@ -452,10 +640,16 @@ class PromotionExtractor:
                     )
                 ]
                 + ocr_errors,
+                ocr_results=tuple(ocr_results),
                 execution_status=ExecutionStatus.FAILED,
             )
 
-        candidates = self._build_candidates(response.candidates)
+        candidates = list(self._build_candidates(response.candidates))
+        for candidate in candidates:
+            candidate.content_id = content_id
+            candidate.content_version = evidence.version_number
+            candidate.content_hash = evidence.content_hash
+        candidates = tuple(candidates)
         if (
             not candidates
             and response.classification is ContentClassification.UNDETERMINED
@@ -463,7 +657,9 @@ class PromotionExtractor:
             classification = ContentClassification.NON_PROMOTION
         else:
             classification = response.classification
-        unresolved = tuple(dict.fromkeys((*response.unresolved_fields,)))
+        unresolved = tuple(
+            dict.fromkeys((*response.unresolved_fields, *sorted(low_confidence_fields)))
+        )
         return PromotionExtractionResult(
             **base,
             content_hash=evidence.content_hash,
@@ -472,6 +668,7 @@ class PromotionExtractor:
             unresolved_fields=unresolved,
             execution_status=ExecutionStatus.SUCCESS,
             issues=ocr_errors,
+            ocr_results=tuple(ocr_results),
         )
 
     @staticmethod

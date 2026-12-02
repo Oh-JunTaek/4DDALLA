@@ -104,6 +104,10 @@ class ContentAccessGrant(ContractModel):
     def has_internal_analysis_permission(self) -> bool:
         return PolicyPurpose.INTERNAL_ANALYSIS in self.permitted_purposes
 
+    @property
+    def has_external_ai_transfer_permission(self) -> bool:
+        return PolicyPurpose.EXTERNAL_AI_TRANSFER in self.permitted_purposes
+
 
 class ContentEvidence(ContractModel):
     """The version-specific, auditable payload passed to extraction."""

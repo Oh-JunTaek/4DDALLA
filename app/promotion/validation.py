@@ -11,6 +11,7 @@ is cached, published, or converted into a store-availability claim.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Iterable
 from datetime import UTC, datetime
 
@@ -26,11 +27,15 @@ from app.promotion.content import (
     ContentBlock,
     ContentBlockKind,
     ContentEvidence,
+    ContentIntegrityError,
     normalized_block_text,
+    verify_content_integrity,
 )
 from app.promotion.contracts import (
     BenefitKind,
     CheckOutcome,
+    EvidenceAnchor,
+    OcrResult,
     PromotionCandidate,
     PromotionValidationResult,
     ValidationCheck,
@@ -38,6 +43,176 @@ from app.promotion.contracts import (
 )
 
 RULE_VERSION = "1.0"
+
+#: Candidate fields that carry an explicit evidence label.  ``None`` remains a
+#: generic quote (the historical contract); a named field is then checked with
+#: its own deterministic constraint.
+FIELD_BEARING_ANCHORS = frozenset(
+    {
+        "item.name",
+        "name",
+        "product",
+        "title",
+        "list_price_krw",
+        "list_price",
+        "normal_price",
+        "original_price",
+        "sale_price_krw",
+        "sale_price",
+        "discount_percent",
+        "claimed_discount_percent",
+        "free_quantity",
+        "purchase_quantity",
+        "start_at",
+        "end_at",
+        "time_windows",
+        "conditions",
+        "scope_type",
+        "excluded_store_labels",
+        "unresolved_fields",
+    }
+)
+_NAMED_PRICE_FIELDS = frozenset(
+    {
+        "list_price_krw",
+        "list_price",
+        "normal_price",
+        "original_price",
+        "sale_price_krw",
+        "sale_price",
+    }
+)
+_NAMED_QUANTITY_FIELDS = frozenset({"free_quantity", "purchase_quantity"})
+
+
+def _numeric_tokens(text: str) -> tuple[int, ...]:
+    values: set[int] = set()
+    for token in re.findall(r"\d[\d,]*", text):
+        cleaned = token.replace(",", "")
+        if cleaned:
+            values.add(int(cleaned))
+    return tuple(sorted(values))
+
+
+def _named_field_issue(
+    candidate: PromotionCandidate,
+    anchor: EvidenceAnchor,
+    checks: list[ValidationCheck],
+) -> None:
+    """Check the deterministic part of an object field's evidence anchor."""
+
+    field = anchor.field
+    if not field or not field.strip():
+        return
+    if field not in FIELD_BEARING_ANCHORS:
+        _check(
+            checks,
+            "evidence.field_unknown",
+            CheckOutcome.REVIEW,
+            f"the anchor names an unknown candidate field {field!r}",
+        )
+        return
+    quote = normalized_block_text(
+        ContentBlock(
+            block_id=anchor.target,
+            kind=ContentBlockKind.TEXT,
+            text=anchor.quote,
+        )
+    )
+    tokens = _numeric_tokens(quote)
+
+    if field in {"item.name", "name", "product"}:
+        names: set[str] = set()
+        for item in candidate.items:
+            if not item.name or not item.name.strip():
+                continue
+            try:
+                names.add(
+                    normalized_block_text(
+                        ContentBlock(
+                            block_id="item",
+                            kind=ContentBlockKind.TEXT,
+                            text=item.name,
+                        )
+                    )
+                )
+            except ValueError:
+                continue
+        if names and not any(name and name in quote for name in names):
+            _check(
+                checks,
+                "evidence.field_value_mismatch",
+                CheckOutcome.REVIEW,
+                "the menu-item anchor does not contain any extracted item name",
+            )
+        return
+
+    expected: tuple[int, ...] = ()
+    if field in _NAMED_PRICE_FIELDS:
+        expected = tuple(
+            sorted(
+                {
+                    price
+                    for item in candidate.items
+                    for price in (
+                        item.list_price_krw
+                        if field not in {"sale_price_krw", "sale_price"}
+                        else item.sale_price_krw,
+                    )
+                    if price is not None
+                }
+            )
+        )
+        if expected and not any(price in tokens for price in expected):
+            _check(
+                checks,
+                "evidence.field_value_mismatch",
+                CheckOutcome.REVIEW,
+                "the price anchor does not contain the extracted price",
+            )
+        return
+
+    if field in _NAMED_QUANTITY_FIELDS:
+        expected = tuple(
+            sorted(
+                {
+                    quantity
+                    for item in candidate.items
+                    for quantity in (
+                        item.free_quantity
+                        if field == "free_quantity"
+                        else item.purchase_quantity
+                    )
+                    if quantity is not None
+                }
+            )
+        )
+        if expected and not any(quantity in tokens for quantity in expected):
+            _check(
+                checks,
+                "evidence.field_value_mismatch",
+                CheckOutcome.REVIEW,
+                "the quantity anchor does not contain the extracted quantity",
+            )
+        return
+
+    if field in {"discount_percent", "claimed_discount_percent"}:
+        expected = tuple(
+            sorted(
+                {
+                    item.claimed_discount_percent
+                    for item in candidate.items
+                    if item.claimed_discount_percent is not None
+                }
+            )
+        )
+        if expected and not any(percent in tokens for percent in expected):
+            _check(
+                checks,
+                "evidence.field_value_mismatch",
+                CheckOutcome.REVIEW,
+                "the percentage anchor does not contain the claimed percentage",
+            )
 
 
 def discount_measure(
@@ -93,8 +268,50 @@ class PromotionValidator:
         evidence: ContentEvidence,
         *,
         validated_at: datetime | None = None,
+        ocr_results: tuple[OcrResult, ...] = (),
     ) -> PromotionValidationResult:
         checks: list[ValidationCheck] = []
+
+        try:
+            verify_content_integrity(evidence)
+        except ContentIntegrityError:
+            _check(
+                checks,
+                "evidence.integrity_failed",
+                CheckOutcome.REVIEW,
+                "the supplied content no longer reproduces its declared hash",
+            )
+
+        if (
+            candidate.content_id is not None
+            and candidate.content_id != evidence.content_id
+        ):
+            _check(
+                checks,
+                "candidate.content_id_mismatch",
+                CheckOutcome.REVIEW,
+                "the candidate was bound to a different content version",
+            )
+        if (
+            candidate.content_version is not None
+            and candidate.content_version != evidence.version_number
+        ):
+            _check(
+                checks,
+                "candidate.content_version_mismatch",
+                CheckOutcome.REVIEW,
+                "the candidate was bound to a different content version number",
+            )
+        if (
+            candidate.content_hash is not None
+            and candidate.content_hash != evidence.content_hash
+        ):
+            _check(
+                checks,
+                "candidate.content_hash_mismatch",
+                CheckOutcome.REVIEW,
+                "the candidate was extracted from different content bytes",
+            )
 
         if evidence.access.identity_status is not SourceIdentityStatus.VERIFIED:
             _check(
@@ -259,9 +476,24 @@ class PromotionValidator:
                     None,
                 )
                 if block is None:
-                    if any(
-                        image.image_id == anchor.target for image in evidence.images
-                    ):
+                    image_target = anchor.target.removeprefix("ocr:")
+                    image = next(
+                        (
+                            candidate_image
+                            for candidate_image in evidence.images
+                            if candidate_image.image_id == image_target
+                        ),
+                        None,
+                    )
+                    ocr_result = next(
+                        (
+                            ocr_result
+                            for ocr_result in ocr_results
+                            if ocr_result.image_id == image_target
+                        ),
+                        None,
+                    )
+                    if image is None or ocr_result is None:
                         _check(
                             checks,
                             "evidence.image_without_ocr",
@@ -269,12 +501,42 @@ class PromotionValidator:
                             "an image anchor is referenced but no OCR text was supplied",
                         )
                     else:
-                        _check(
-                            checks,
-                            "evidence.target_unknown",
-                            CheckOutcome.REVIEW,
-                            f"the anchor target {anchor.target!r} is not part of the content version",
-                        )
+                        matched_fragment = False
+                        try:
+                            anchor_excerpt = normalized_block_text(
+                                ContentBlock(
+                                    block_id=ocr_result.image_id,
+                                    kind=ContentBlockKind.TEXT,
+                                    text=anchor.quote,
+                                )
+                            )
+                        except ValueError:
+                            anchor_excerpt = ""
+                        for fragment in ocr_result.fragments:
+                            try:
+                                fragment_text = normalized_block_text(
+                                    ContentBlock(
+                                        block_id=ocr_result.image_id,
+                                        kind=ContentBlockKind.TEXT,
+                                        text=fragment.text,
+                                    )
+                                )
+                            except ValueError:
+                                continue
+                            if (
+                                anchor_excerpt
+                                and fragment_text
+                                and anchor_excerpt in fragment_text
+                            ):
+                                matched_fragment = True
+                                break
+                        if not matched_fragment:
+                            _check(
+                                checks,
+                                "evidence.quote_not_found",
+                                CheckOutcome.REVIEW,
+                                "the quoted OCR excerpt was not found in the image evidence",
+                            )
                     continue
                 excerpt = normalized_block_text(
                     ContentBlock(
@@ -284,6 +546,7 @@ class PromotionValidator:
                     )
                 )
                 if excerpt and excerpt in normalized_block_text(block):
+                    _named_field_issue(candidate, anchor, checks)
                     continue
                 _check(
                     checks,
@@ -383,6 +646,9 @@ class PromotionValidator:
             evidence_refs=tuple(
                 dict.fromkeys(anchor.target for anchor in candidate.evidence)
             ),
+            content_id=evidence.content_id,
+            content_version=evidence.version_number,
+            content_hash=evidence.content_hash,
             validated_at=validated_at or datetime.now(UTC),
             validator_version=self._validator_version,
             rules_version=self._rules_version,

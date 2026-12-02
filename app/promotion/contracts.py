@@ -110,6 +110,39 @@ class ExtractedItem(ContractModel):
         return self
 
 
+class OcrFragment(ContractModel):
+    """A recognised image region with a confidence, not an OCR verdict."""
+
+    text: str = Field(min_length=1)
+    confidence: float = Field(ge=0.0, le=1.0)
+    bbox: tuple[float, float, float, float] | None = None
+    polygon: tuple[tuple[float, float], ...] = ()
+
+    @model_validator(mode="after")
+    def _coordinate_requirement(self) -> OcrFragment:
+        if self.bbox is None and not self.polygon:
+            raise ValueError("an OCR fragment needs a bbox or a polygon")
+        if self.bbox is not None:
+            left, top, right, bottom = self.bbox
+            if right < left or bottom < top:
+                raise ValueError("bbox must have non-negative width and height")
+        if self.polygon and len(self.polygon) < 3:
+            raise ValueError("polygon needs at least three points")
+        return self
+
+
+class OcrResult(ContractModel):
+    """The output of one OCR provider for one image."""
+
+    image_id: str = Field(min_length=1)
+    image_hash: str | None = None
+    fragments: tuple[OcrFragment, ...] = ()
+    provider_id: str | None = None
+    provider_version: str | None = None
+    model_id: str | None = None
+    model_version: str | None = None
+
+
 class PromotionCandidateDraft(ContractModel):
     """One extraction-model event proposal, before stable identity assignment."""
 
@@ -145,6 +178,12 @@ class PromotionCandidate(PromotionCandidateDraft):
 
     candidate_id: UUID = Field(default_factory=uuid4)
     version: Annotated[StrictInt, Field(ge=1)] = CANDIDATE_VERSION
+    # The extractor writes this binding; a model proposal cannot invent it.
+    # They are optional on the draft so extraction tests and pre-extraction
+    # drafts remain simple, while production candidates always carry them.
+    content_id: UUID | None = None
+    content_version: Annotated[StrictInt, Field(ge=1)] | None = None
+    content_hash: str | None = Field(default=None, min_length=1)
 
 
 class PromotionExtractionResult(ContractModel):
@@ -160,6 +199,7 @@ class PromotionExtractionResult(ContractModel):
     candidates: tuple[PromotionCandidate, ...] = ()
     unresolved_fields: tuple[str, ...] = ()
     issues: tuple[ExecutionIssue, ...] = ()
+    ocr_results: tuple[OcrResult, ...] = ()
     model_id: str = Field(min_length=1)
     model_version: str = Field(min_length=1)
     extractor_version: str = Field(min_length=1)
@@ -216,6 +256,9 @@ class PromotionValidationResult(ContractModel):
     checks: tuple[ValidationCheck, ...]
     issues: tuple[ValidationIssue, ...] = ()
     evidence_refs: tuple[str, ...] = ()
+    content_id: UUID | None = None
+    content_version: Annotated[StrictInt, Field(ge=1)] | None = None
+    content_hash: str | None = None
     validated_at: datetime
     validator_version: str = Field(min_length=1)
     rules_version: str = Field(min_length=1)

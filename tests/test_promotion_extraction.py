@@ -45,6 +45,7 @@ from app.promotion.extraction import (
     ExtractionModelResponse,
     OcrFragment,
     OcrResult,
+    ProcessingExecutionMode,
 )
 
 
@@ -318,6 +319,162 @@ def test_ocr_failure_is_recorded_without_erasing_text_evidence() -> None:
         "extraction.ocr_unavailable"
     ]
     assert raw_model.requests[0].segments[0].text == content.blocks[0].text
+
+
+def test_ocr_image_mismatch_is_rejected_instead_of_bound_to_another_image() -> None:
+    content = _content(with_image=True)
+    ocr = ScriptedOcrProvider(
+        {
+            "menu-image": OcrResult(
+                image_id="another-image",
+                fragments=(
+                    OcrFragment(
+                        text="1+1",
+                        confidence=0.99,
+                        bbox=(0.0, 0.0, 10.0, 10.0),
+                    ),
+                ),
+            )
+        }
+    )
+    extraction_model = ScriptedExtractionModel(
+        [ExtractionModelResponse(classification=ContentClassification.NON_PROMOTION)]
+    )
+    result = PromotionExtractor(
+        InMemoryContentRepository([content]),
+        extraction_model,
+        ocr_provider=ocr,
+    ).execute(content.content_id)
+    assert result.execution_status.value == "SUCCESS"
+    assert "extraction.ocr_image_mismatch" in {
+        issue.error_code for issue in result.issues
+    }
+    assert len(extraction_model.requests[0].segments) == 1
+    assert "1+1" not in extraction_model.requests[0].segments[-1].text
+
+
+def test_ocr_hash_mismatch_is_rejected() -> None:
+    content = _content(with_image=True)
+    ocr = ScriptedOcrProvider(
+        {
+            "menu-image": OcrResult(
+                image_id="menu-image",
+                image_hash="0" * 64,
+                fragments=(
+                    OcrFragment(
+                        text="1+1",
+                        confidence=0.99,
+                        bbox=(0.0, 0.0, 10.0, 10.0),
+                    ),
+                ),
+            )
+        }
+    )
+    extraction_model = ScriptedExtractionModel(
+        [ExtractionModelResponse(classification=ContentClassification.NON_PROMOTION)]
+    )
+    result = PromotionExtractor(
+        InMemoryContentRepository([content]),
+        extraction_model,
+        ocr_provider=ocr,
+    ).execute(content.content_id)
+    assert result.execution_status.value == "SUCCESS"
+    assert "extraction.ocr_hash_mismatch" in {
+        issue.error_code for issue in result.issues
+    }
+    assert len(extraction_model.requests[0].segments) == 1
+
+
+def test_low_confidence_ocr_is_surfaced_as_an_unresolved_field() -> None:
+    content = _content(with_image=True)
+    ocr = ScriptedOcrProvider(
+        {
+            "menu-image": OcrResult(
+                image_id="menu-image",
+                fragments=(
+                    OcrFragment(
+                        text="1+1", confidence=0.3, bbox=(0.0, 0.0, 10.0, 10.0)
+                    ),
+                ),
+            )
+        }
+    )
+    extraction_model = ScriptedExtractionModel(
+        [ExtractionModelResponse(classification=ContentClassification.NON_PROMOTION)]
+    )
+    result = PromotionExtractor(
+        InMemoryContentRepository([content]),
+        extraction_model,
+        ocr_provider=ocr,
+    ).execute(content.content_id)
+    assert result.execution_status.value == "SUCCESS"
+    assert result.unresolved_fields == ("ocr.low_confidence",)
+    assert "extraction.ocr_low_confidence" in {
+        issue.error_code for issue in result.issues
+    }
+    assert extraction_model.requests[0].segments[-1].text == "1+1"
+
+
+def test_empty_normalized_content_is_a_structured_failure_not_a_miss() -> None:
+    content = _content()
+    content.blocks = (
+        ContentBlock(
+            block_id="headline",
+            kind=ContentBlockKind.HTML,
+            text="<main><p></p></main>",
+        ),
+    )
+    content.content_hash = content_digest(content)
+    model = ScriptedExtractionModel(
+        [ExtractionModelResponse(classification=ContentClassification.NON_PROMOTION)]
+    )
+    result = PromotionExtractor(
+        InMemoryContentRepository([content]),
+        model,
+    ).execute(content.content_id)
+    assert result.execution_status.value == "FAILED"
+    assert [issue.error_code for issue in result.issues] == [
+        "extraction.normalized_content_empty"
+    ]
+    assert model.requests == []
+
+
+def test_invalid_model_response_is_a_structured_failure() -> None:
+    content = _content()
+
+    class InvalidResponseModel:
+        provider_id = "synthetic-invalid"
+        version = "1.0"
+
+        def extract(self, request):
+            return {"candidates": []}
+
+    result = PromotionExtractor(
+        InMemoryContentRepository([content]),
+        InvalidResponseModel(),  # type: ignore[arg-type]
+    ).execute(content.content_id)
+    assert result.execution_status.value == "FAILED"
+    assert "extraction.model_response_invalid" in {
+        issue.error_code for issue in result.issues
+    }
+
+
+def test_external_processing_requires_a_separate_transfer_grant() -> None:
+    content = _content()  # PROCESSING only
+    model = ScriptedExtractionModel(
+        [ExtractionModelResponse(candidates=(_candidate(),))]
+    )
+    extractor = PromotionExtractor(
+        InMemoryContentRepository([content]),
+        model,
+        model_processing_mode=ProcessingExecutionMode.EXTERNAL,
+    )
+    result = extractor.execute(content.content_id)
+    assert result.execution_status.value == "RESTRICTED"
+    assert [issue.error_code for issue in result.issues] == [
+        "extraction.external_ai_transfer_missing"
+    ]
+    assert model.requests == []
 
 
 def test_idempotency_key_changes_only_for_version_bound_dimensions() -> None:

@@ -224,3 +224,43 @@ def test_issue_records_are_not_hidden_by_pass_checks() -> None:
     )
     assert result.issues
     assert all(issue.detail for issue in result.issues)
+
+
+def test_named_field_anchor_must_mention_the_extracted_value() -> None:
+    content = _content(body="Latte 5,000 4,000 6,000")
+    candidate = _candidate(
+        evidence=(
+            EvidenceAnchor(target="headline", quote="6,000", field="list_price_krw"),
+        )
+    )
+    result = _validator().validate(candidate, content)
+    assert result.status is PromotionValidationStatus.REVIEW_REQUIRED
+    assert "evidence.field_value_mismatch" in {check.code for check in result.checks}
+
+
+def test_item_name_anchor_is_not_satisfied_by_an_unrelated_word() -> None:
+    content = _content(body="Latte 5,000 cold brew 4,000")
+    candidate = _candidate(
+        evidence=(
+            EvidenceAnchor(target="headline", quote="cold brew", field="item.name"),
+        )
+    )
+    result = _validator().validate(candidate, content)
+    assert result.status is PromotionValidationStatus.REVIEW_REQUIRED
+    assert "evidence.field_value_mismatch" in {check.code for check in result.checks}
+
+
+def test_candidate_bound_to_another_content_version_is_not_approved() -> None:
+    candidate = _candidate()
+    candidate.content_id = uuid4()
+    result = _validator().validate(candidate, _content())
+    assert result.status is PromotionValidationStatus.REVIEW_REQUIRED
+    assert "candidate.content_id_mismatch" in {check.code for check in result.checks}
+
+
+def test_integrity_mismatch_is_review_required_not_automatically_validated() -> None:
+    content = _content()
+    content.content_hash = "0" * 64
+    result = _validator().validate(_candidate(), content)
+    assert result.status is PromotionValidationStatus.REVIEW_REQUIRED
+    assert "evidence.integrity_failed" in {check.code for check in result.checks}
