@@ -1,6 +1,7 @@
 # 4 DDALLA — Session Handoff
 
 - Status: HANDOFF v36 (2026-12-02 LONG-RUN-09 — PART A 운영 경계 보완·B 로컬 추출 어댑터·C OCR 경계·D 합성 평가 1회·E 추출 잡 실행기 / 이전 v35: 2026-12-02 LONG-RUN-08 — PART A rev 008·B 등록/검수·C HTTP transport·D 수집 워커 어댑터, 로컬/격리 검증 / 이전 v34: 2026-12-02 LONG-RUN-07 — 영속화·큐·개발 공개 API / 이전 누적: v33 — v32 누적·2026-12-01 LONG-RUN-02 PART A — 정책 목적 복합키·공통 정책 판정·조회 정합성·개발 모드 게이트·Alembic 005(격리·백업·복원 검증·개발 DB 005 적용·푸시) / 2026-12-01 LONG-RUN-01 PART A — 후보 계약 확장·이중 저장 게이트·정책 선택 수정·후보별 SAVEPOINT 격리·공간 조회·Alembic 004·개발 DB 004 적용·develop 푸시 / P1-DB-02B 라이브 검증·마무리 완료·로컬 커밋 / P1-DB-HARDEN-01 로컬 완료(8edd333·c3fd0e6·1a438e5 등) / P1-DB-HARDEN-02 안정화 항목 로컬 완료(77140e0·4dcf7ae)·기본 검증 통과 / 2026-11-19 Engine 접속 회복→라이브 부분 재검증(§G), 잔여 항목 보류 / P1-DATA-01 물리 모델 설계 초안(9cdd1bd) → **1차 도메인 스키마 구현(2026-11-21, 로컬·미적용, §M**: ORM+002 작성·구현 검사 통과·라이브/적용 미실행) / 2026-11-22 검증 라운드(§N: P0 페이즈 단언·PostGIS 전제·공간 인덱스 정합·가드레 단위 테스트) / 2026-11-23~26 최종 실DB 검증: 조건부 브리지 피어 게이트 승인·구현·단위 검증 통과 → 11-25 라이브 격리 왕복·통합 테스트·사전 게이트·백업·**002 적용·사후 검증 전부 통과(rev 002)** → 11-26 말미 Engine 재단절(플래핑)로 컨테이너·health 재확인 미완(데이터 불변) / P2-STORE-01(2026-11-27) StoreDiscovery 계약·공급자 인터페이스·실행 로직·합성 공급자·DB-free 테스트 44건 로컬 구현 — 물리 스키마·실제 공급자 연동 없음(별도 승인 사안) / P2-STORE-02(2026-11-28) 페이지네이션 안전성(토큰 추적·반복/순환 감지·명시 예산)·개별 매장 provider_id 검증·상태 판정 정합 + 회귀 테스트 — 물리 스키마·실제 공급자 연동 없음(별도 승인 사안) / P2-STORE-03(2026-11-28) 실행 상태 판정 수정(PARTIAL/FAILED 분리·유효 페이지 기준) + 공급자 조사·연동 타당성 평가 문서 작성(공식 문서 중심·다수 미확인 표기) — 공급자 미확정·실제 연동/키/크롤 없음 / P2-STORE-04(2026-11-28) 공급자 선정 확정 근거·공식 API 기술 명세 조사·데이터 이용 정책 준비·업종 매핑 초안·어댑터/물리모델/갱신정책/POC 설계 문서화 + DECISIONS OPEN-001 승인 기록 — 실제 호출·키 발급·계정·다운로드·신규 DDL/ORM 없음 / 원격 push·main 병합·배포는 사용자 승인 대기)
+- **v37 (2026-12-03, CI-HOTFIX-01 + EXAONE-POC-01 + FRANCHISE-COLLECTION-01):** `requirements.txt`에 `Pillow==13.0.0`을 명시해 CI의 `tests/test_rapid_ocr.py` `ModuleNotFoundError: PIL`을 수정하고, 깨끗한 venv에서 requirements 전체 설치 후 RapidOCR 테스트 4건 통과를 확인했다. 선택적 의존성(`rapidocr`·`onnxruntime`)은 기존처럼 기본 설치 목록에 넣지 않았다. 배치형 EXAONE 어댑터와 합성 평가 스크립트, 비상업/데이터 권리 검토 문서, 프랜차이즈 단위 수집 설계 문서를 추가했다. 아래 §AA 참조.
 - **v33 verification:** DB-free suite `463 passed, 29 skipped, 0 failed`; actual PostgreSQL suite `490 passed, 2 skipped, 0 failed`. Ruff on `app`/`tests`/`scripts` and format checks on the new/changed Python files passed. No Alembic revision, DDL, ORM mutation, or live collection was added. Published projection was exercised only with synthetic UUIDs; no store is represented as actually discounted.
 - **v35 (2026-12-02, LONG-RUN-08):** PART A의 권위 상태 재검사·원자적 발행(rev 008)을 확인했고, B의 공식 출처 등록/검수 경계, C의 allow-list HTTP transport와 `SourceMonitor.observe_response`, D의 단일 실행 collection worker를 추가했다. **verification:** DB-free suite `487 passed, 36 skipped, 0 failed`; 실제 PostgreSQL 포함 전체 suite `521 passed, 2 skipped, 0 failed`; Ruff `app`/`tests`/`scripts`와 대상 포맷 검사 통과. Alembic head `008`이며 개발 DB의 기존 데이터는 `stores=3,755`, `publication_records=0`으로 보존됐다. loopback 테스트 서버와 합성 fetcher만 사용했고 실제 외부 웹사이트·DNS·공급자·OCR/LLM 호출은 없었다. 스케줄러·영구 워커 프로세스·실공급자 연동은 이 구현에 포함하지 않는다.
 - **v36 (2026-12-02, LONG-RUN-09 PART A 마무리·B·C·D·E):** `StructuredExtractionModel`용 로컬 Ollama 어댑터(`app/promotion/ollama_extractor.py` — 루프백 목적지 강제·`format:json`·문서/OCR 텍스트를 지시가 아닌 증거로 취급), OCR 경계(`asset_store.py`·`ocr.py` — 자산 SHA-256 재검증, BBox를 갖는 프래그먼트, 테스트용 실행기 주입, 실제 바이너리 미설치로 실 OCR 실행은 하지 않음), `promotion.extract` 실행기(`extraction_worker.py` — lease/attempt 소유권 재검사, 공급자 오류 매핑, 검증기 통과분 revision 저장, 공개 상태는 변경하지 않음)를 추가했다. PART A의 `resolve_source_purposes`·`execution_key`·`asset_hashes`도 함께 마무리했다. 합성 20케이스 텍스트 평가를 실제 로컬 모델로 1회 실행한 결과는 다음과 같으며, 이는 성능 주장이 아니라 계약 준수 스냅샷이다: 모델 응답까지 도달한 13건 중 11건이 기대 분류와 일치했고, 2건(`sale_price_only`, `prompt_injection`)은 `NON_PROMOTION`으로 보수적으로 응답했으며, 나머지 7건은 응답 이전 요청 경계에서 실패(`extraction.model_request_failed`, 각 22.3–22.6초)해 내용 정확도 분모에서 제외해야 한다. 완료 13건 중 8건에서는 동일 후보 항목이 2–3건씩 중복 출력되어 검증 단계의 명시적 중복 제거 규칙이 필요함을 확인했다(자동 병합은 구현하지 않음). **verification:** DB-free suite `497 passed, 37 skipped, 0 failed`; PostgreSQL 포함 전체 `532 passed, 2 skipped, 0 failed`; `ruff check app tests` 통과. Alembic head는 `009`이며 001–008은 수정하지 않았고, 공개 데이터에는 변화가 없다. loopback 모델과 합성 자료만 사용했으며 외부 웹사이트·유료 API·외부 AI 전송은 없었다.
@@ -319,3 +320,41 @@
 - 개발 DB 검증: 005→007 적용 전 백업을 보관했고, 격리 DB에서 001→007→001→007 왕복을 별도로 통과시킨 뒤 개발 DB에 적용했다. 적용 후 `stores=3,755`, `place_observations=6,894`는 그대로이며 synthetic 통합 테스트의 임시 기록은 모두 rollback되어 `publication_records=0`, `sources=0`, `extraction_runs=0`, `collection_jobs=0`이다.
 - 알려진 범위 제한: `promotion_items`/`rules`/`scopes`/`store_rules`/`evidence`/`validation_results`는 007의 예약된 물리 테이블이지만, 현재 쓰기 경로는 revision의 후보·검증 요약, `store_promotions`, `publication_records`만 기록한다. 따라서 이 구현은 콘텐츠-행사 N:M 연결(`promotion_sources`)이나 이벤트별 임시 테이블의 전체 이력을 아직 물질화하지 않는다. 실제 운영 공개·미검증 캠페인의 자동 게시·일반 제공은 하지 않는다.
 - Git: 구현·테스트·마이그레이션과 문서는 `develop` 로컬 커밋으로 남기고, 원격 계보 재확인 뒤 §4의 일반 `origin/develop` 푸시 범위 안에서만 게시한다. PR 생성·main 병합·main 푸시·배포는 이번 작업에서 수행하지 않는다.
+
+## AA. 2026-12-03 — CI-HOTFIX-01, EXAONE POC, 프랜차이즈 설계
+
+### AA.1 CI / Pillow
+- 실패한 실행 `46908925322`는 `9391d36`의 CI로, `tests/test_rapid_ocr.py`의 `from PIL import Image`에서 `ModuleNotFoundError: No module named 'PIL'`가 원인이었다.
+- `requirements.txt`에 `Pillow==13.0.0` 한 줄만 추가했다. `rapidocr`와 `onnxruntime`은 선택적 런타임이므로 기본 의존성 목록에 추가하지 않았고, 어댑터의 지연 import 구조도 변경하지 않았다.
+- 기존 `.venv`에 이미 설치되어 있던 패키지에 의존하지 않도록, 임시 Python 3.11 venv를 만들어 `pip install -r requirements.txt`를 수행한 뒤 `tests/test_rapid_ocr.py`를 실행해 4개 테스트가 모두 통과함을 확인했다.
+- CI 성공 실행: `46914867010` (`f8aaab7246cb20b090a14a84d5196a719c98d0f7`, completed success) — https://github.com/Oh-JunTaek/4DDALLA/actions/runs/46914867010.
+- `requirements.txt` 변경은 `f8aaab7`로 커밋되어 `origin/develop`에 fast-forward 반영됐다.
+
+### AA.2 EXAONE adapter
+- `app/promotion/exaone_extractor.py`는 `POST /v1/chat/completions`와 `k-exaone_v2.5` 모델을 사용하며, 문서에 없는 구조화 출력 파라미터를 임의로 보내지 않는다. JSON 계약은 프롬프트에 두고 응답은 `ExtractionModelResponse`로 엄격 검증한다.
+- 오류는 연결/타임아웃/HTTP/401·403/429/빈 응답/잘림/JSON/스키마/예산 초과를 구분한다. 키·응답 본문은 예외 메시지나 진단값에 넣지 않는다. 재시도는 구현하지 않았다.
+- 전환 지점은 `build_structured_extraction_model()`로 분리했으며, 알 수 없는 공급자는 Ollama로 자동 fallback하지 않는다.
+- `tests/test_exaone_extractor.py` 11건 통과. `ruff check app tests scripts`와 변경 파일 포맷 검사도 통과했다. 이 테스트는 `post` 콜백만 주입하며 실제 네트워크를 사용하지 않는다.
+
+### AA.3 합성 평가 (제한적 결과)
+- `Docs/EXAONE-2.5-ADAPTER.md`와 `scripts/evaluate_exaone.py`로 `tests/fixtures/long_run_09_eval.json`의 합성 20개 사례를 실제 API에 요청했다. 요청 간 1초 지연, 동시 1개, 재시도 없음의 조건이었다.
+- 결과: 12건 성공, 8건 실패. 실패 사례는 `synth-06`, `free-gift-01`, `time-window-01`, `day-rule-01`, `branch-limited-01`, `missing-year-01`, `two-events-01`, `small-print-01`이었다.
+- 성공 12건의 평균 완료 시간은 31.36초(6.78–56.83초)였고, 누적 프롬프트 토큰은 6,679, 완료 토큰은 16,234였다. 제공된 응답의 `reasoning_tokens`는 모두 0이어서 추론 사용량으로 해석하지 않았다.
+- 1차 실행의 항목별 평가 결과를 파일로 직렬화하는 과정에서 스크립트 버그가 발생해 해당 필드가 저장되지 않았다. 예산과 무재시도 원칙 때문에 답변을 다시 호출하지 않았고, 따라서 유효 후보 생성률·가격/조건 정확도·중복률·인용 근거율은 이 회차의 검증된 수치로 제시하지 않는다. 집계 함수는 이후 수정했으나, 이 회차의 점수는 소급 복원하지 않았다.
+- 이번 평가는 합성 fixture만 사용했으며 실제 매장명, 고객 정보, SEMAS 원본, 실제 웹페이지는 전송하지 않았다.
+
+### AA.4 사용권 / 데이터 제한
+- `Docs/EXAONE-USE-RIGHTS.md`에 공식 이용약관(2026-11-09 시행)의 비상업적 이용 제한, 입력·출력의 학습 이용 조항, 개인정보 금지, API 키 보호 의무를 정리했다.
+- 현 POC는 비상업적 평가로 한정하며, 제품의 상용 연동에는 별도 계약·승인이 필요하다. API 키는 저장소·문서·로그에 남기지 않았다.
+
+### AA.5 브랜드 단위 수집 설계
+- `Docs/FRANCHISE-COLLECTION-01.md`에서 매장 탐색·출처 검수·수집·추출·지점 적용의 책임 경계를 정리했다. 기존 `StoreDiscovery`, `SourceDiscovery`, `SourceMonitor`, `SourceRegistry`, `Collection worker`, `PromotionExtractor`, `StorePromotionMatcher`를 재사용하고, 신규 테이블이나 다단계 크롤러를 전제하지 않았다.
+- 로컬 PostgreSQL의 읽기 전용 집계 결과 매장 3,755개 중 `brand_id`가 있는 매장은 0개였다. 스키마에 서현역 800m 서비스 영역을 표시하는 플래그가 없어, 이 값을 서현역 반경 집계로 해석하지 않았다. 집계는 개별 매장명·주소를 출력하지 않았다.
+- 이 설계는 자동 만료·자동 재적용을 이미 구현한 기능으로 주장하지 않는다. 시기 조건의 재검증과 지점별 표시 권한은 별도 운영 규칙으로 남겼다.
+
+### AA.6 검증 / Git
+- DB-free 전체 suite: `516 passed, 39 skipped, 1 warning` (실패 0). 새 어댑터의 11개 단위 테스트와 기존 4개 RapidOCR 테스트를 포함한 clean venv 실행: `15 passed`.
+- `ruff check app tests scripts`: 통과. `ruff format --check` 대상 변경 파일 3개: 통과. `py_compile`: 통과.
+- 신규 외부 API·DB 마이그레이션·실제 수집은 없었고, PostgreSQL은 기존 읽기 전용 집계에만 사용했다.
+- Git: 개발 커밋 `879a8c7`(어댑터·테스트·평가 도구·모듈 문서), `5a0c6e4`(권리·프랜차이즈 문서). 이 문서는 후속 핸드오프 커밋에서 갱신되며, 최종 원격 확인은 완료 보고에 기록한다.
+- 잔여/미검증: EXAONE의 항목별 품질 점수는 이 회차에서 얻지 못했고, Ollama와의 동일 코퍼스 전체 비교는 수행하지 않았다. 실제 상용 연동과 `EXAONE_API_KEY`의 장기 운영은 별도 승인 사안이다.
