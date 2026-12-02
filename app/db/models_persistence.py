@@ -343,6 +343,9 @@ class SourceCheckpoint(Base):
     )
     change_type: Mapped[str | None] = mapped_column(sa.Text(), nullable=True)
     content_hash: Mapped[str | None] = mapped_column(sa.Text(), nullable=True)
+    asset_hashes: Mapped[list[str]] = mapped_column(
+        JSONB, nullable=False, server_default=sa.text("'[]'::jsonb")
+    )
     etag: Mapped[str | None] = mapped_column(sa.Text(), nullable=True)
     last_modified: Mapped[str | None] = mapped_column(sa.Text(), nullable=True)
     note: Mapped[str | None] = mapped_column(sa.Text(), nullable=True)

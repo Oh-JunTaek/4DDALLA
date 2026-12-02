@@ -135,6 +135,9 @@ class ContentFetchRequest(ContractModel):
     url: str = Field(min_length=1)
     method: str = Field(min_length=1)
     max_bytes: StrictInt = Field(default=1_000_000, gt=0)
+    #: Actual HTTP attempts (initial request plus every redirect) permitted for
+    #: this fetch.  It is not the extraction/analysis budget.
+    request_budget: StrictInt = Field(default=1, ge=1)
     allowed_content_types: tuple[str, ...] = tuple(SUPPORTED_CONTENT_TYPES)
 
 

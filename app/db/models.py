@@ -36,6 +36,7 @@ __all__ = [
     "PlaceObservation",
     "ProviderPlaceRef",
     "Source",
+    "SourceAccessGrant",
     "SourceEvidence",
     "SourceLink",
     "Store",
@@ -208,6 +209,46 @@ class SourceLink(Base):
         sa.CheckConstraint(
             "identity_status IN ('VERIFIED','REVIEW_REQUIRED','REJECTED')",
             name="ck_source_links_identity_status",
+        ),
+    )
+
+
+class SourceAccessGrant(Base):
+    __tablename__ = "source_access_grants"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        PGUUID(as_uuid=True), primary_key=True, default=_uuid4
+    )
+    source_id: Mapped[uuid.UUID] = mapped_column(
+        PGUUID(as_uuid=True),
+        sa.ForeignKey("sources.id", ondelete="RESTRICT"),
+        nullable=False,
+        index=True,
+    )
+    purpose: Mapped[str] = mapped_column(sa.Text(), nullable=False)
+    allowed: Mapped[bool] = mapped_column(sa.Boolean(), nullable=False)
+    scope: Mapped[str | None] = mapped_column(sa.Text(), nullable=True)
+    evidence_ref: Mapped[str | None] = mapped_column(sa.Text(), nullable=True)
+    decided_by: Mapped[str | None] = mapped_column(sa.Text(), nullable=True)
+    decided_at: Mapped[datetime.datetime] = mapped_column(
+        sa.DateTime(timezone=True), nullable=False
+    )
+    created_at: Mapped[datetime.datetime] = mapped_column(
+        sa.DateTime(timezone=True), nullable=False, server_default=sa.func.now()
+    )
+    updated_at: Mapped[datetime.datetime] = mapped_column(
+        sa.DateTime(timezone=True),
+        nullable=False,
+        server_default=sa.func.now(),
+        onupdate=sa.func.now(),
+    )
+
+    __table_args__ = (
+        sa.CheckConstraint(
+            "purpose IN ('COLLECTION','STORAGE','PROCESSING','INTERNAL_ANALYSIS',"
+            "'SERVICE_DISPLAY','EXTERNAL_AI_TRANSFER','REDISTRIBUTION',"
+            "'COMMERCIAL_USE')",
+            name="ck_source_access_grants_purpose",
         ),
     )
 

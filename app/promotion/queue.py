@@ -183,6 +183,22 @@ class JobQueue:
             return
         self._finish(job, "PERMISSION_BLOCKED", error_code)
 
+    def is_owned(
+        self,
+        job_id: UUID,
+        worker_id: str,
+        *,
+        expected_attempt: int | None = None,
+        now: datetime | None = None,
+    ) -> bool:
+        """Whether *worker_id* currently holds a valid, unexpired lease."""
+        return self._owns(
+            self._session.get(models.CollectionJob, job_id),
+            worker_id,
+            expected_attempt,
+            now=now,
+        )
+
     def renew_lease(
         self,
         job_id: UUID,

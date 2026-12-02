@@ -145,7 +145,16 @@ class HttpContentFetcher:
     def fetch(self, request: ContentFetchRequest) -> FetchedContent:
         url = request.url
         remaining_redirects = self.max_redirects
+        remaining_requests = request.request_budget
         for _ in range(self.max_redirects + 1):
+            if remaining_requests < 1:
+                raise TransportError(
+                    "HTTP request budget exhausted",
+                    provider_id="http-transport",
+                    error_code="transport.request_budget",
+                    retryable=False,
+                )
+            remaining_requests -= 1
             scheme, host, port, path = self._validated_target(url)
             addresses = self._resolve(host, port)
             if not addresses:

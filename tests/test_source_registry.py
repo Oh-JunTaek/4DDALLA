@@ -65,6 +65,23 @@ def test_registered_source_is_review_gated_and_monitored_once() -> None:
         assert job.status == "PENDING"
         duplicate = create_monitor_job(session, source.id)
         assert duplicate.id == job.id
+        next_round = create_monitor_job(
+            session,
+            source.id,
+            request_budget=2,
+            execution_key="scheduled-round-2",
+        )
+        assert next_round.id != job.id
+        assert next_round.payload["execution_key"] == "scheduled-round-2"
+        assert (
+            create_monitor_job(
+                session,
+                source.id,
+                request_budget=2,
+                execution_key="scheduled-round-2",
+            ).id
+            == next_round.id
+        )
         assert (
             session.scalar(
                 select(func.count())

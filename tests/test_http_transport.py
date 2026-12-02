@@ -120,7 +120,11 @@ def test_redirect_is_followed_after_target_validation(
 ) -> None:
     host, port = local_server
     content = _fetcher(host, port).fetch(
-        ContentFetchRequest(url=f"http://{host}:{port}/redirect", method="GET")
+        ContentFetchRequest(
+            url=f"http://{host}:{port}/redirect",
+            method="GET",
+            request_budget=2,
+        )
     )
     assert content.http_status == 200
     assert "Synthetic offer" in (content.body or "")
@@ -163,7 +167,11 @@ def test_redirect_to_disallowed_host_is_rejected(local_server: tuple[str, int]) 
     )
     with pytest.raises(TransportError) as excinfo:
         fetcher.fetch(
-            ContentFetchRequest(url=f"http://{host}:{port}/outside", method="GET")
+            ContentFetchRequest(
+                url=f"http://{host}:{port}/outside",
+                method="GET",
+                request_budget=2,
+            )
         )
     assert excinfo.value.error_code == "transport.host_not_allowed"
 
