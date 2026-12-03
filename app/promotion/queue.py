@@ -84,7 +84,11 @@ class JobQueue:
         return job
 
     def claim(
-        self, worker_id: str, *, now: datetime | None = None
+        self,
+        worker_id: str,
+        *,
+        job_id: UUID | None = None,
+        now: datetime | None = None,
     ) -> ClaimedJob | None:
         current = _aware(now)
         statement = (
@@ -108,6 +112,8 @@ class JobQueue:
             .order_by(models.CollectionJob.available_at)
             .with_for_update(skip_locked=True)
         )
+        if job_id is not None:
+            statement = statement.where(models.CollectionJob.id == job_id)
         job = self._session.scalar(statement)
         if job is None:
             return None

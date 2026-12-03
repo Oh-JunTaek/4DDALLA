@@ -7,6 +7,7 @@ existing worker; the CLI itself only prepares and inspects that boundary.
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
@@ -53,11 +54,20 @@ class RegisteredSource:
 
 
 @dataclass(frozen=True, slots=True)
+class PurposeDecision:
+    """One explicit purpose decision returned by an operator review."""
+
+    purpose: str
+    allowed: bool
+
+
+@dataclass(frozen=True, slots=True)
 class ReviewedSource:
     source_id: str
     identity_status: str
     collection_permission: str
     purposes: tuple[str, ...]
+    purpose_decisions: tuple[PurposeDecision, ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -102,7 +112,12 @@ class CollectResult:
 
 
 def _uuid(value: str | UUID) -> UUID:
-    return value if isinstance(value, UUID) else UUID(str(value))
+    if isinstance(value, UUID):
+        return value
+    try:
+        return UUID(str(value))
+    except (AttributeError, TypeError, ValueError) as exc:
+        raise PocError("invalid UUID value") from exc
 
 
 def register_source(
@@ -117,15 +132,18 @@ def register_source(
 ) -> RegisteredSource:
     if (brand_id is None) == (store_id is None):
         raise PocError("exactly one --brand-id or --store-id is required")
-    registration = register_official_source(
-        session,
-        url=url,
-        channel_type=channel_type,
-        method=method,
-        brand_id=None if brand_id is None else _uuid(brand_id),
-        store_id=None if store_id is None else _uuid(store_id),
-        evidence_ref=evidence_ref,
-    )
+    try:
+        registration = register_official_source(
+            session,
+            url=url,
+            channel_type=channel_type,
+            method=method,
+            brand_id=None if brand_id is None else _uuid(brand_id),
+            store_id=None if store_id is None else _uuid(store_id),
+            evidence_ref=evidence_ref,
+        )
+    except ValueError as exc:
+        raise PocError(str(exc)) from exc
     return RegisteredSource(
         source_id=str(registration.source_id),
         url=url,
@@ -141,38 +159,72 @@ def review_source(
     source_id: str | UUID,
     verified: bool,
     collection_permission: str,
-    purposes: tuple[str, ...] = REQUIRED_PURPOSES,
+    purposes: Sequence[PolicyPurpose | str] = (),
+    purpose_decisions: Mapping[PolicyPurpose | str, bool] | None = None,
     evidence_ref: str | None = None,
     decided_by: str | None = None,
 ) -> ReviewedSource:
+    """Apply review decisions without inferring one purpose from another.
+
+    When *purpose_decisions* is supplied, it is authoritative and enables an
+    explicit rejection with ``False``.  The legacy *purposes* sequence is still
+    accepted, but only names explicitly allowed purposes; no unrelated purpose is
+    implied from another purpose or from the collection permission.
+    """
     source_id = _uuid(source_id)
-    result = review_official_source(
-        session,
-        source_id,
-        identity_status=(
-            SourceIdentityStatus.VERIFIED
-            if verified
-            else SourceIdentityStatus.REVIEW_REQUIRED
-        ),
-        collection_permission=CollectionPermissionStatus(collection_permission.upper()),
-        evidence_ref=evidence_ref,
-    )
-    for purpose in purposes:
-        grant_source_purpose(
+    try:
+        result = review_official_source(
             session,
             source_id,
-            purpose=PolicyPurpose(purpose) if isinstance(purpose, str) else purpose,
-            allowed=collection_permission.upper() == "ALLOWED",
+            identity_status=(
+                SourceIdentityStatus.VERIFIED
+                if verified
+                else SourceIdentityStatus.REVIEW_REQUIRED
+            ),
+            collection_permission=CollectionPermissionStatus(
+                collection_permission.upper()
+            ),
             evidence_ref=evidence_ref,
-            decided_by=decided_by,
         )
+    except ValueError as exc:
+        raise PocError(str(exc)) from exc
+
+    if purpose_decisions is None:
+        decided: dict[PolicyPurpose, bool] = {
+            purpose
+            if isinstance(purpose, PolicyPurpose)
+            else PolicyPurpose(purpose): True
+            for purpose in purposes
+        }
+    else:
+        decided = {
+            key if isinstance(key, PolicyPurpose) else PolicyPurpose(key): bool(value)
+            for key, value in purpose_decisions.items()
+        }
+
+    decisions: list[PurposeDecision] = []
+    for decided_purpose, allow in sorted(
+        decided.items(), key=lambda item: item[0].value
+    ):
+        try:
+            grant_source_purpose(
+                session,
+                source_id,
+                purpose=decided_purpose,
+                allowed=allow,
+                evidence_ref=evidence_ref,
+                decided_by=decided_by,
+            )
+        except ValueError as exc:
+            raise PocError(str(exc)) from exc
+        decisions.append(PurposeDecision(purpose=decided_purpose.value, allowed=allow))
+
     return ReviewedSource(
         source_id=str(source_id),
         identity_status=str(result.identity_status),
         collection_permission=str(result.collection_permission),
-        purposes=tuple(
-            p.value if isinstance(p, PolicyPurpose) else p for p in purposes
-        ),
+        purposes=tuple(decision.purpose for decision in decisions),
+        purpose_decisions=tuple(decisions),
     )
 
 
@@ -288,6 +340,12 @@ def collect_once(
     max_content_bytes: int = 1_000_000,
     now: datetime | None = None,
 ) -> CollectResult:
+    """Claim one predetermined source-monitor job and execute it once.
+
+    The job is claimed by its identifier; an unrelated pending job is never
+    selected.  The fetcher is the only network boundary, so no actual HTTP is
+    performed unless the caller injects an approved implementation.
+    """
     source_id = _uuid(source_id)
     plan = dry_run(
         session,
@@ -296,20 +354,22 @@ def collect_once(
         execution_key=execution_key,
     )
     if fetcher is None:
-        raise PocError("synthetic/collection fetcher is required")
+        raise PocError("a synthetic/sanctioned collection fetcher is required")
     if not plan.allowed:
         raise PocError("source is not ready for collection: " + ", ".join(plan.missing))
     if request_budget < 1:
         raise PocError("request budget must be positive")
+
     job = create_monitor_job(
         session,
         source_id,
         request_budget=request_budget,
         execution_key=plan.execution_key,
     )
-    claimed = JobQueue(session).claim(worker_id, now=now)
+    claimed = JobQueue(session).claim(worker_id, job_id=job.id, now=now)
     if claimed is None or claimed.id != job.id:
         raise PocError("the source monitor job could not be claimed")
+
     result = process_collection_job(
         session,
         job.id,
@@ -317,14 +377,56 @@ def collect_once(
         fetcher=fetcher,
         max_content_bytes=max_content_bytes,
     )
+    if result is None:
+        current = session.get(models.CollectionJob, job.id)
+        error_code = (
+            current.last_error_code
+            if current is not None and current.last_error_code
+            else "collection.not_completed"
+        )
+        return CollectResult(
+            job_id=str(job.id),
+            status=str(current.status if current is not None else "UNKNOWN"),
+            version_id=None,
+            extraction_job_id=None,
+            issues=(error_code,),
+        )
+
+    version_id: str | None = None
+    extraction_job_id: str | None = None
+    ref = result.extraction_ref
+    if ref is not None:
+        version = session.scalar(
+            select(models.ContentVersion.id)
+            .join(
+                models.SourceContent,
+                models.SourceContent.id == models.ContentVersion.source_content_id,
+            )
+            .where(
+                models.SourceContent.source_id == source_id,
+                models.ContentVersion.content_hash == ref.content_hash,
+            )
+            .order_by(models.ContentVersion.version_number.desc())
+            .limit(1)
+        )
+        if version is not None:
+            version_id = str(version)
+            extraction_job_id = session.scalar(
+                select(models.CollectionJob.id).where(
+                    models.CollectionJob.job_type == "promotion.extract",
+                    models.CollectionJob.idempotency_key == f"extraction:{version_id}",
+                )
+            )
+            if extraction_job_id is not None:
+                extraction_job_id = str(extraction_job_id)
+
+    issues = tuple(issue.error_code for issue in (result.issues or ()))
     return CollectResult(
         job_id=str(job.id),
-        status=f"{getattr(result, 'status', '')}",
-        version_id=str(result.content_id)
-        if getattr(result, "content_id", None)
-        else None,
-        extraction_job_id=None,
-        issues=(),
+        status=str(result.status),
+        version_id=version_id,
+        extraction_job_id=extraction_job_id,
+        issues=issues,
     )
 
 

@@ -358,3 +358,12 @@
 - 신규 외부 API·DB 마이그레이션·실제 수집은 없었고, PostgreSQL은 기존 읽기 전용 집계에만 사용했다.
 - Git: 개발 커밋 `879a8c7`(어댑터·테스트·평가 도구·모듈 문서), `5a0c6e4`(권리·프랜차이즈 문서). 이 문서는 후속 핸드오프 커밋에서 갱신되며, 최종 원격 확인은 완료 보고에 기록한다.
 - 잔여/미검증: EXAONE의 항목별 품질 점수는 이 회차에서 얻지 못했고, Ollama와의 동일 코퍼스 전체 비교는 수행하지 않았다. 실제 상용 연동과 `EXAONE_API_KEY`의 장기 운영은 별도 승인 사안이다.
+
+## CC. 2026-12-03 — SOURCE-CLI-02 final integration
+- 누락된 `source_poc.py`/CLI 변경은 새 기능을 만들지 않고 기존 POC 계약을 확정하는 데 집중했다. `review`는 이제 공식성·수집 권한 결정과 별개로, 호출자가 지정한 목적 결정만 `SourceAccessGrant`에 기록한다. 목적 보고서(`reviewed.purpose_decisions`)가 거부 결과를 포함하므로, `ALLOWED` 수집 허가만으로 저장·가공 등의 권한이 생기지 않는다.
+- `collect_once`는 첫 번째 대기 작업을 무작위로 잡지 않도록 생성 직후의 `source_monitor` 작업 ID만 claim한다. 성공 시 실제 저장된 `ContentVersion`을 조회하고, `promotion.extract`의 멱등 키(`extraction:<version_id>`)로 후속 작업 ID를 반환한다. 실패 시에는 완료 상태를 성공으로 잘못 보고하지 않고 작업의 종료 상태와 오류 코드를 반환한다.
+- 준비/검사 단계는 `inspect_source`와 기존 `url_safety_issue`를 유지하고, dry-run은 DB에 작업을 만들지 않는다. 등록/검토는 `Refresh` 없이 현재 세션 세션 상태를 반영하며, URL·UUID 입력 오류는 사용자 조치 가능한 `PocError`로 변환한다.
+- `tests/test_source_poc.py`는 목적별 권한이 서로 자동 추론되지 않는지(허용/거부 및 재검토), 지정 작업만 claim하는지, 검토 단계 이후 실제 버전/후속 추출 작업이 연결되는지를 독립적인 DB 회귀 시나리오로 검증한다. DB가 없는 환경에서는 해당 테스트들이 명시적으로 skip되며, 이는 통과로 간주하지 않는다.
+- DB-free 전체 suite는 이번 검토에서 `519 passed, 42 skipped`로 확인됐다(Python/Ruff 실행 환경 기준).
+- 실제 DB 세션에서는 `DATABASE_URL`을 Git, 문서, 로그에 남기지 않았고, 테스트는 fixture 생성 후 rollback 하는 기존 패턴을 따른다.
+- 이번 변경은 별도 아키텍처 재설계가 아니라 SOURCE-CLI-01의 POC 기능을 단일 목적지 흐름으로 마감하는 것이며, 외부 사이트·LLM·OCR·실제 매장 브랜드 연결을 수행하지 않는다.

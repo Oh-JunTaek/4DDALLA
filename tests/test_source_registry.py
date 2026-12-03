@@ -54,7 +54,9 @@ def test_registered_source_is_review_gated_and_monitored_once() -> None:
             create_monitor_job(session, source.id)
 
         source.collection_permission = CollectionPermissionStatus.ALLOWED.value
-        link = session.scalar(select(models.SourceLink))
+        link = session.scalar(
+            select(models.SourceLink).where(models.SourceLink.source_id == source.id)
+        )
         assert link is not None
         link.identity_status = SourceIdentityStatus.VERIFIED.value
         session.flush()
