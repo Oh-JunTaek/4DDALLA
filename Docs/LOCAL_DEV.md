@@ -10,6 +10,22 @@
 - Git 2.55+ (repo workflow: `main` = 승인된 안정 기준선, `develop` = 개발 - `AGENTS.md`)
 - No external API keys; default test suite is DB-free; DB-dependent checks are explicit (see Verify below).
 
+## Verified local environment (ENV-01, 2026-12-03)
+
+- Repository root: `C:\Users\wns53\Documents\GitHub\4DDALLA` (confirmed with `git rev-parse --show-toplevel`).
+- Existing `.venv` was selected; its interpreter is `C:\Users\wns53\Documents\GitHub\4DDALLA\.venv\Scripts\python.exe` (Python 3.11.9).
+- A separate `venv\` directory was checked and does not exist. The existing `.venv` was already functional and was not reinstalled.
+- Verified tool versions: `pip 24.0`, `pytest 9.2.0`, SQLAlchemy 2.0.57, psycopg 3.3.9, Ruff 0.17.4.
+- The `app` package imports successfully from this interpreter. Use explicit interpreter paths rather than the activation script:
+
+```powershell
+.venv\Scripts\python.exe --version
+.venv\Scripts\python.exe -m pip --version
+.venv\Scripts\python.exe -m pytest --version
+.venv\Scripts\python.exe -c "import sqlalchemy, psycopg, app"
+.venv\Scripts\ruff.exe --version
+```
+
 ## Setup
 
 ```powershell
@@ -46,6 +62,10 @@ npm run build                        # Vite production build
 #      -> .venv\Scripts\python.exe -m pytest tests/test_db_layer.py -v   # missing env / failed connect = not skipped - report as fail/incomplete
 #   3) isolated migration round-trip (opt-in, DDALLA_TEST_ISOLATED_MIGRATION_DB): rerun 2) with the flag on
 #      guard: loopback + 5432 + postgresql+psycopg + non-protected DB only; own scratch DB is created/dropped; downgrade base never against a general DB
+#   4) read-only database diagnostics: .venv\Scripts\python.exe scripts/db_diag.py
+#      reads docker/.env in-process, opens an explicit READ ONLY transaction, and prints only aggregate counts
+#   5) read-only brand candidate scan (aggregate counts only): .venv\Scripts\python.exe scripts/brand_scan.py --radius-m 800
+#      use --radius-m 1000 for the optional radius; names/addresses/individual rows are never printed
 # CI (.github/workflows/ci.yml) is unchanged - default run stays DB-free
 ```
 
@@ -61,5 +81,9 @@ Optional type check: `cd frontend; npx tsc --noEmit` (TypeScript 7.0.2).
   converts on checkout. If a toolchain ever needs LF-checkout, decide
   `core.eol`/`core.autocrlf` explicitly rather than mixing.
 - Ports: backend 8000, Vite default 5173 — change if occupied.
+- BRAND-01 status (2026-12-03): `tests/test_brand_candidates.py` now passes against the completed
+  candidate aggregation API (`merge_brand_profiles`, `rank_brand_candidates`, and token
+  normalization). `ruff check .` is clean. The full DB-free suite reports
+  `523 passed, 42 skipped`.
 - This document is a guide, not a claim that all steps were machine-verified
   in CI; remote CI runs only after push/pull (not approved yet).
