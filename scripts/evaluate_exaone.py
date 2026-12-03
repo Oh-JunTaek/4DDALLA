@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Run the synthetic LONG-RUN-09 corpus against the hosted EXAONE adapter.
 
 The script is intentionally a manual, opt-in evaluation tool.  It never runs
