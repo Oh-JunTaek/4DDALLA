@@ -21,7 +21,11 @@ if str(_ROOT) not in sys.path:
 
 from app.db import models
 from app.db.engine import create_db_engine
-from app.discovery.brand_candidates import BrandCandidateExplorer
+from app.discovery.brand_candidates import (
+    BrandCandidateExplorer,
+    find_brand_dictionary_matches,
+)
+from app.discovery.brand_dictionary import INITIAL_BRAND_DICTIONARY
 from scripts.db_diag import _database_url, _load_compose_env
 
 #: Seohyeon Station baseline used for the real store scan (LONG-RUN-03).
@@ -63,6 +67,39 @@ def _stores_in_radius(session: Session, latitude: float, longitude: float, radiu
     )
 
 
+def _dictionary_metrics(
+    service_rows: list,
+    token_candidate_store_ids: set[str],
+) -> dict[str, int]:
+    store_mappings = [
+        {"store_id": row.store_id, "display_name": row.name}
+        for row in service_rows
+    ]
+    matches = find_brand_dictionary_matches(store_mappings, INITIAL_BRAND_DICTIONARY)
+    matched_store_ids = {entry.store_id for entry in matches}
+    matched_brand_names = {
+        alias.brand_name for entry in matches for alias in entry.matches
+    }
+    overlap_store_ids = matched_store_ids & token_candidate_store_ids
+    dictionary_only_store_ids = matched_store_ids - token_candidate_store_ids
+    unidentified_by_token = {
+        row.store_id for row in service_rows if row.store_id not in token_candidate_store_ids
+    }
+    unidentified = unidentified_by_token - matched_store_ids
+    return {
+        "dictionary_brand_count": len(INITIAL_BRAND_DICTIONARY),
+        "dictionary_matched_brand_count": len(matched_brand_names),
+        "dictionary_candidate_store_count": len(matched_store_ids),
+        "token_dictionary_overlap_store_count": len(overlap_store_ids),
+        "dictionary_only_store_count": len(dictionary_only_store_ids),
+        "dictionary_multi_brand_store_count": sum(
+            1 for entry in matches if len(entry.matches) > 1
+        ),
+        "token_unmatched_service_store_count": len(unidentified_by_token),
+        "unidentified_service_store_count": len(unidentified),
+    }
+
+
 def _scan(radius_m: int) -> dict[str, int]:
     center_latitude, center_longitude = SERVICE_CENTER
     values = _load_compose_env(Path("docker/.env"))
@@ -100,13 +137,17 @@ def _scan(radius_m: int) -> dict[str, int]:
                     1 for count in group_presence.values() if count > 1
                 )
                 unmatched = service_store_ids - candidate_store_ids
+                dictionary_metrics = _dictionary_metrics(
+                    service_rows, candidate_store_ids
+                )
                 return {
                     "total_stores": total,
                     "service_target_stores": len(service_store_ids),
-                    "brand_candidate_groups": len(groups),
-                    "candidate_store_count": len(candidate_store_ids),
-                    "multi_group_store_count": multi_group_stores,
-                    "unidentified_service_stores": len(unmatched),
+                    "token_candidate_group_count": len(groups),
+                    "token_candidate_store_count": len(candidate_store_ids),
+                    "token_multi_group_store_count": multi_group_stores,
+                    "token_unmatched_service_store_count": len(unmatched),
+                    **dictionary_metrics,
                 }
             finally:
                 connection.exec_driver_sql("ROLLBACK")
@@ -131,10 +172,17 @@ def main() -> int:
     labels = (
         ("total_stores", "total_stores"),
         ("service_target_stores", "service_target_stores"),
-        ("brand_candidate_groups", "brand_candidate_groups"),
-        ("candidate_store_count", "candidate_store_count"),
-        ("multi_group_store_count", "multi_group_store_count"),
-        ("unidentified_service_stores", "unidentified_service_stores"),
+        ("token_candidate_group_count", "brand_candidate_groups"),
+        ("token_candidate_store_count", "candidate_store_count"),
+        ("token_multi_group_store_count", "multi_group_store_count"),
+        ("token_unmatched_service_store_count", "unidentified_token_stores"),
+        ("dictionary_brand_count", "dictionary_brand_count"),
+        ("dictionary_matched_brand_count", "dictionary_matched_brand_count"),
+        ("dictionary_candidate_store_count", "dictionary_candidate_store_count"),
+        ("token_dictionary_overlap_store_count", "token_dictionary_overlap_store_count"),
+        ("dictionary_only_store_count", "dictionary_only_store_count"),
+        ("dictionary_multi_brand_store_count", "dictionary_multi_brand_store_count"),
+        ("unidentified_service_store_count", "unidentified_after_dictionary_stores"),
     )
     print(f"radius: {args.radius_m}m")
     for key, label in labels:

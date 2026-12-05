@@ -208,6 +208,10 @@ def rank_brand_candidates(
         for store_id in candidate_ids:
             if store_id not in store_ids:
                 store_ids.append(store_id)
+        deferred_store_ids: list[Any] = []
+        for other_cluster in clusters[1:]:
+            for member in other_cluster:
+                deferred_store_ids.extend(member["store_ids"])
 
         merged = {
             "canonical_brand": label,
@@ -224,12 +228,15 @@ def rank_brand_candidates(
             ),
             "ambiguous": any(
                 bool(member["input"].get("ambiguous", False))
+                or member["input"].get("needs_operator_confirmation", False)
                 for member in selected
             ),
             "needs_operator_review": len(selected) < 2
             or any(member["input"].get("needs_operator_review", False) for member in selected),
             "source_count": len(selected),
         }
+        if deferred_store_ids:
+            merged["deferred_store_ids"] = deferred_store_ids
         ranked.append(merged)
 
     markers: dict[int, list[str]] = {}
@@ -255,6 +262,9 @@ class BrandDictionaryEntry:
 
     brand_name: str
     aliases: tuple[str, ...] = ()
+    service_categories: tuple[str, ...] = ()
+    verification_status: str = "UNVERIFIED"
+    verification_note: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -300,9 +310,15 @@ def _coerce_brand_dictionary_entry(entry: Any) -> BrandDictionaryEntry | None:
     if isinstance(entry, BrandDictionaryEntry):
         name = entry.brand_name
         aliases = entry.aliases
+        service_categories = entry.service_categories
+        verification_status = entry.verification_status
+        verification_note = entry.verification_note
     elif isinstance(entry, str):
         name = entry
         aliases = ()
+        service_categories = ()
+        verification_status = "UNVERIFIED"
+        verification_note = None
     elif isinstance(entry, Mapping):
         name = (
             entry.get("brand_name")
@@ -311,6 +327,13 @@ def _coerce_brand_dictionary_entry(entry: Any) -> BrandDictionaryEntry | None:
             or entry.get("name")
         )
         aliases = entry.get("aliases") or entry.get("alias_names") or ()
+        service_categories = tuple(
+            entry.get("service_categories") or entry.get("categories") or ()
+        )
+        verification_status = str(
+            entry.get("verification_status") or entry.get("official_status") or "UNVERIFIED"
+        )
+        verification_note = entry.get("verification_note") or entry.get("note")
     else:
         return None
 
@@ -323,8 +346,13 @@ def _coerce_brand_dictionary_entry(entry: Any) -> BrandDictionaryEntry | None:
         aliases=tuple(
             str(alias).strip()
             for alias in aliases
-            if str(alias).strip() and str(alias).strip() != str(name).strip()
+            if str(alias).strip() and str(alias).strip().casefold() != str(name).strip().casefold()
         ),
+        service_categories=tuple(
+            str(category).strip() for category in service_categories if str(category).strip()
+        ),
+        verification_status=str(verification_status or "UNVERIFIED").strip(),
+        verification_note=verification_note,
     )
 
 
@@ -428,15 +456,27 @@ def merge_brand_profiles(
             if alias not in aliases:
                 aliases.append(alias)
     merged["aliases"] = aliases
-    if candidate.get("canonical_brand"):
-        merged["canonical_brand"] = candidate["canonical_brand"]
+    existing_name = existing.get("canonical_brand")
+    candidate_name = candidate.get("canonical_brand")
+    if existing_name:
+        merged["canonical_brand"] = existing_name
+    elif candidate_name:
+        merged["canonical_brand"] = candidate_name
     elif "canonical_brand" not in merged:
         merged["canonical_brand"] = existing.get("canonical_brand", "")
+    if (
+        existing_name
+        and candidate_name
+        and str(existing_name).strip().casefold()
+        != str(candidate_name).strip().casefold()
+    ):
+        merged["conflict"] = True
 
     candidate_conflict = bool(
         candidate.get("conflict", False) or candidate.get("ambiguous", False)
     )
-    merged["conflict"] = bool(existing.get("conflict", False) or candidate_conflict)
+    name_conflict = bool(merged.get("conflict", False))
+    merged["conflict"] = bool(existing.get("conflict", False) or candidate_conflict or name_conflict)
     merged["ambiguous"] = bool(existing.get("ambiguous", False) or candidate.get("ambiguous", False))
     return merged
 

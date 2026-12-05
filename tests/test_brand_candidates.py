@@ -8,6 +8,7 @@ from app.discovery.brand_candidates import (
     normalize_store_name,
     rank_brand_candidates,
 )
+from app.discovery.brand_dictionary import INITIAL_BRAND_DICTIONARY
 
 
 def test_name_normalization_preserves_brand_tokens():
@@ -68,6 +69,7 @@ def test_candidate_ranking_deduplicates_phonetics_and_conflicts():
     assert by_guess["스타벅스"]["conflict"] is False
     assert by_guess["카페루나"]["store_ids"] == [105, 106]
     assert by_guess["스타벅스/루나"]["merge_candidates"] == ["카페루나"]
+    assert by_guess["스타벅스"]["deferred_store_ids"] == [104]
 
 
 def test_brand_profile_merge_reports_ambiguous_shared_tokens():
@@ -89,6 +91,24 @@ def test_brand_profile_merge_reports_ambiguous_shared_tokens():
     assert candidate["conflict"] is True
     assert candidate["ambiguous"] is True
     assert "서현점" in candidate["aliases"]
+
+
+def test_existing_canonical_brand_is_not_overwritten():
+    existing = {
+        "profile_id": "brand-1",
+        "canonical_brand": "카페루나",
+        "aliases": ["cafe luna"],
+    }
+    candidate = {
+        "canonical_brand": "스타벅스",
+        "aliases": ["starbucks"],
+    }
+
+    result = merge_brand_profiles(existing, candidate)
+
+    assert result["canonical_brand"] == "카페루나"
+    assert result["conflict"] is True
+    assert set(result["aliases"]) == {"cafe luna", "starbucks"}
 
 
 def test_local_brand_label_never_purports_network_visibility():
@@ -166,6 +186,18 @@ def test_partial_alias_is_not_mistaken_for_a_whole_token():
     brands = [BrandDictionaryEntry("카페")]
 
     assert find_brand_dictionary_matches([store], brands) == []
+
+
+def test_initial_dictionary_is_unverified_and_not_generic():
+    assert len(INITIAL_BRAND_DICTIONARY) >= 25
+    generic_terms = {"카페", "커피", "베이커리", "음식점"}
+    for entry in INITIAL_BRAND_DICTIONARY:
+        assert entry.brand_name.strip()
+        assert entry.verification_status == "UNVERIFIED"
+        assert entry.verification_note
+        assert entry.service_categories
+        terms = (entry.brand_name, *entry.aliases)
+        assert all(not term.casefold() in generic_terms for term in terms)
 
 
 def test_radius_filter_uses_meter_geography_and_radius_value() -> None:
