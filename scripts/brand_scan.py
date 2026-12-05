@@ -10,6 +10,7 @@ import argparse
 import sys
 from pathlib import Path
 
+from geoalchemy2 import Geography
 from sqlalchemy import func, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
@@ -23,7 +24,15 @@ from app.db.engine import create_db_engine
 from app.discovery.brand_candidates import BrandCandidateExplorer
 from scripts.db_diag import _database_url, _load_compose_env
 
-SERVICE_CENTER = (37.4979, 127.0983)
+#: Seohyeon Station baseline used for the real store scan (LONG-RUN-03).
+SERVICE_CENTER = (37.3851167, 127.1232944)
+
+
+def _geography_point(longitude: float, latitude: float):
+    return (
+        func.ST_SetSRID(func.ST_Point(longitude, latitude), 4326)
+        .cast(Geography(geometry_type="Point", srid=4326))
+    )
 
 
 def _stores_in_radius(session: Session, latitude: float, longitude: float, radius: int) -> int:
@@ -41,17 +50,11 @@ def _stores_in_radius(session: Session, latitude: float, longitude: float, radiu
             )
             .where(
                 func.ST_DWithin(
-                    func.ST_SetSRID(
-                        func.ST_Point(
-                            models.PlaceObservation.longitude,
-                            models.PlaceObservation.latitude,
-                        ),
-                        4326,
+                    _geography_point(
+                        models.PlaceObservation.longitude,
+                        models.PlaceObservation.latitude,
                     ),
-                    func.ST_SetSRID(
-                        func.ST_Point(longitude, latitude),
-                        4326,
-                    ),
+                    _geography_point(longitude, latitude),
                     radius,
                 )
             )

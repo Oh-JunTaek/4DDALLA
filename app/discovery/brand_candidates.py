@@ -14,6 +14,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
+from geoalchemy2 import Geography
 from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
@@ -79,6 +80,11 @@ def normalize_store_name(raw_name: str) -> list[str]:
     while tokens and tokens[-1].isdigit():
         tokens.pop()
     return tokens
+
+
+def _geography_point(longitude: Any, latitude: Any) -> Any:
+    geo_point = Geography(geometry_type="Point", srid=4326)
+    return func.ST_SetSRID(func.ST_Point(longitude, latitude), 4326).cast(geo_point)
 
 
 def _candidate_tokens(candidate: Mapping[str, Any]) -> tuple[str, ...]:
@@ -388,14 +394,10 @@ class BrandCandidateExplorer:
         if not (-90.0 <= latitude <= 90.0 and -180.0 <= longitude <= 180.0):
             raise ValueError("center coordinates are out of range")
 
-        observation_geometry = func.ST_SetSRID(
-            func.ST_Point(PlaceObservation.longitude, PlaceObservation.latitude),
-            4326,
+        observation_geometry = _geography_point(
+            PlaceObservation.longitude, PlaceObservation.latitude
         )
-        center_geometry = func.ST_SetSRID(
-            func.ST_Point(longitude, latitude),
-            4326,
-        )
+        center_geometry = _geography_point(longitude, latitude)
         statement = (
             select(
                 Store.id,

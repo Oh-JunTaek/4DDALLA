@@ -1,6 +1,7 @@
 """Tests for local brand candidate exploration."""
 
 from app.discovery.brand_candidates import (
+    BrandCandidateExplorer,
     merge_brand_profiles,
     normalize_store_name,
     rank_brand_candidates,
@@ -102,3 +103,26 @@ def test_local_brand_label_never_purports_network_visibility():
     )[0]
     assert candidate["canonical_brand"] == "로컬브루"
     assert candidate["needs_operator_review"] is True
+
+
+def test_radius_filter_uses_meter_geography_and_radius_value() -> None:
+    statements: list[object] = []
+
+    class CapturingSession:
+        def execute(self, statement):
+            statements.append(statement)
+            return []
+
+    explorer = BrandCandidateExplorer(CapturingSession())  # type: ignore[arg-type]
+    explorer.load_observation_candidates(
+        37.3851167, 127.1232944, 800, service_only=True
+    )
+    explorer.load_observation_candidates(
+        37.3851167, 127.1232944, 1000, service_only=True
+    )
+
+    for statement, radius in zip(statements, ("800", "1000"), strict=True):
+        sql = str(statement.compile(compile_kwargs={"literal_binds": True}))
+        assert "geography(POINT,4326)" in sql
+        assert "ST_DWithin" in sql
+        assert radius in sql
