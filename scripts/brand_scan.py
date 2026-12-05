@@ -1,7 +1,9 @@
-"""Read-only brand-candidate aggregate scan for the service rm.
+"""Read-only brand-candidate scan with an optional local review export.
 
-The scan is explicitly exploratory: it reports aggregate counts only and never
-claims that any candidate has been registered or assigned to a brand.
+The scan is explicitly exploratory: it reports aggregate counts by default and
+never claims that any candidate has been registered or assigned to a brand.
+When `--review-export` is supplied, a local CSV/HTML review sheet can be written
+for the operator; row-level details are never printed to the terminal.
 """
 
 from __future__ import annotations
@@ -23,9 +25,17 @@ from app.db import models
 from app.db.engine import create_db_engine
 from app.discovery.brand_candidates import (
     BrandCandidateExplorer,
+    CandidateGroup,
+    StoreBrandDictionaryMatch,
+    StoreCandidateRow,
     find_brand_dictionary_matches,
 )
 from app.discovery.brand_dictionary import INITIAL_BRAND_DICTIONARY
+from app.discovery.brand_review import (
+    build_review_records,
+    write_review_csv,
+    write_review_html,
+)
 from scripts.db_diag import _database_url, _load_compose_env
 
 #: Seohyeon Station baseline used for the real store scan (LONG-RUN-03).
@@ -70,15 +80,11 @@ def _stores_in_radius(session: Session, latitude: float, longitude: float, radiu
 def _dictionary_metrics(
     service_rows: list,
     token_candidate_store_ids: set[str],
+    matches: list[StoreBrandDictionaryMatch],
 ) -> dict[str, int]:
-    store_mappings = [
-        {"store_id": row.store_id, "display_name": row.name}
-        for row in service_rows
-    ]
-    matches = find_brand_dictionary_matches(store_mappings, INITIAL_BRAND_DICTIONARY)
     matched_store_ids = {entry.store_id for entry in matches}
     matched_brand_names = {
-        alias.brand_name for entry in matches for alias in entry.matches
+        match.brand_name for entry in matches for match in entry.matches
     }
     overlap_store_ids = matched_store_ids & token_candidate_store_ids
     dictionary_only_store_ids = matched_store_ids - token_candidate_store_ids
@@ -100,7 +106,18 @@ def _dictionary_metrics(
     }
 
 
-def _scan(radius_m: int) -> dict[str, int]:
+def _scan_details(
+    radius_m: int,
+) -> tuple[
+    dict[str, int],
+    list[StoreCandidateRow],
+    list[CandidateGroup],
+    list[StoreBrandDictionaryMatch],
+    set[str],
+    set[str],
+]:
+    """Run the read-only scan and return the data needed for review exports."""
+
     center_latitude, center_longitude = SERVICE_CENTER
     values = _load_compose_env(Path("docker/.env"))
     url = _database_url(values)
@@ -137,31 +154,95 @@ def _scan(radius_m: int) -> dict[str, int]:
                     1 for count in group_presence.values() if count > 1
                 )
                 unmatched = service_store_ids - candidate_store_ids
-                dictionary_metrics = _dictionary_metrics(
-                    service_rows, candidate_store_ids
+                store_mappings = [
+                    {"store_id": row.store_id, "display_name": row.name}
+                    for row in service_rows
+                ]
+                matches = find_brand_dictionary_matches(
+                    store_mappings, INITIAL_BRAND_DICTIONARY
                 )
-                return {
+                dictionary_metrics = _dictionary_metrics(
+                    service_rows, candidate_store_ids, matches
+                )
+                ambiguous_ids = {
+                    row.store_id
+                    for group in groups
+                    if group.ambiguous
+                    for row in group.candidates
+                }
+                conflict_ids = {
+                    store_id
+                    for store_id, count in group_presence.items()
+                    if count > 1
+                }
+                summary = {
                     "total_stores": total,
                     "service_target_stores": len(service_store_ids),
                     "token_candidate_group_count": len(groups),
                     "token_candidate_store_count": len(candidate_store_ids),
                     "token_multi_group_store_count": multi_group_stores,
                     "token_unmatched_service_store_count": len(unmatched),
-                    **dictionary_metrics,
                 }
+                summary.update(dictionary_metrics)
+                return (
+                    summary,
+                    service_rows,
+                    groups,
+                    matches,
+                    ambiguous_ids,
+                    conflict_ids,
+                )
             finally:
                 connection.exec_driver_sql("ROLLBACK")
     finally:
         engine.dispose()
 
 
+def _scan(radius_m: int) -> dict[str, int]:
+    return _scan_details(radius_m)[0]
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--radius-m", type=int, choices=(800, 1000), default=800)
+    parser.add_argument(
+        "--review-export",
+        metavar="PATH",
+        help="write a local review CSV/HTML; rows are never printed",
+    )
+    parser.add_argument(
+        "--review-format",
+        choices=("csv", "html"),
+        default="csv",
+        help="review export format (default: csv)",
+    )
     args = parser.parse_args()
 
+    review_records = None
     try:
-        summary = _scan(args.radius_m)
+        if args.review_export:
+            (
+                summary,
+                service_rows,
+                _groups,
+                matches,
+                ambiguous_ids,
+                conflict_ids,
+            ) = _scan_details(args.radius_m)
+            review_records = build_review_records(
+                service_rows,
+                matches,
+                brand_dictionary=INITIAL_BRAND_DICTIONARY,
+                ambiguous_store_ids=ambiguous_ids,
+                conflict_store_ids=conflict_ids,
+            )
+            export_path = Path(args.review_export)
+            if args.review_format == "html":
+                write_review_html(review_records, export_path)
+            else:
+                write_review_csv(review_records, export_path)
+        else:
+            summary = _scan(args.radius_m)
     except (OSError, RuntimeError, SQLAlchemyError, ValueError):
         print(
             "brand scan failed: database access or configuration error",
@@ -187,6 +268,12 @@ def main() -> int:
     print(f"radius: {args.radius_m}m")
     for key, label in labels:
         print(f"{label}: {summary[key]}")
+    if review_records is not None:
+        print(f"review candidate records: {len(review_records)}")
+        print(
+            "review export: "
+            f"{export_path} (local file; do not commit or publish)"
+        )
     return 0
 
 

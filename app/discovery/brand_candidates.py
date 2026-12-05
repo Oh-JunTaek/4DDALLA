@@ -275,6 +275,7 @@ class BrandDictionaryMatch:
     store_name: str
     brand_name: str
     matched_alias: str
+    match_basis: str = "unknown"
 
 
 @dataclass(frozen=True, slots=True)
@@ -396,7 +397,7 @@ def find_brand_dictionary_matches(
         store_name = str(store_name_value).strip()
         token_windows, compact_variants = _name_variants(store_name)
 
-        matched_by_brand: dict[str, tuple[str, str]] = {}
+        matched_by_brand: dict[str, tuple[str, str, str]] = {}
         for brand in brand_entries:
             names = (brand.brand_name, *brand.aliases)
             for alias in names:
@@ -404,14 +405,16 @@ def find_brand_dictionary_matches(
                 if not alias_tokens:
                     continue
                 alias_compact = "".join(alias_tokens)
-                if (
-                    alias_tokens in token_windows
-                    or alias_compact in compact_variants
-                ):
-                    matched_by_brand.setdefault(
-                        brand.brand_name.casefold(),
-                        (brand.brand_name, str(alias).strip()),
-                    )
+                if alias_tokens in token_windows:
+                    basis = "token"
+                elif alias_compact in compact_variants:
+                    basis = "compact"
+                else:
+                    continue
+                matched_by_brand.setdefault(
+                    brand.brand_name.casefold(),
+                    (brand.brand_name, str(alias).strip(), basis),
+                )
 
         if not matched_by_brand:
             continue
@@ -421,8 +424,9 @@ def find_brand_dictionary_matches(
                 store_name=store_name,
                 brand_name=brand_name,
                 matched_alias=matched_alias,
+                match_basis=match_basis,
             )
-            for _, (brand_name, matched_alias) in sorted(
+            for _, (brand_name, matched_alias, match_basis) in sorted(
                 matched_by_brand.items(), key=lambda item: item[0]
             )
         )
