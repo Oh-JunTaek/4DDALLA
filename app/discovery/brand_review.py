@@ -27,6 +27,16 @@ REVIEW_STATUS_VALUES = ("PENDING", "ON_HOLD", "APPROVED", "REJECTED")
 CATEGORY_MATCH = "일치"
 CATEGORY_MISMATCH = "불일치"
 CATEGORY_UNKNOWN = "정보 없음"
+REVIEW_EXPORT_DIRECTORY = "brand-review"
+DATA_HANDLING_NOTICE = (
+    "Review exports contain store-level identifiers and display names. Confirm "
+    "that the applicable provider terms and local data-handling policy permit a "
+    "local copy before creating it; do not commit, publish, or share the file."
+)
+
+
+class ReviewExportError(ValueError):
+    """Raised when a review destination is unsafe or would overwrite data."""
 
 REVIEW_COLUMNS = (
     "review_id",
@@ -237,21 +247,72 @@ def _csv_row(record: BrandReviewRecord) -> dict[str, str]:
     }
 
 
-def write_review_csv(records: Sequence[BrandReviewRecord], path: str | Path) -> Path:
-    """Write a UTF-8 CSV review sheet for local review.
+def _safe_csv_value(value: str) -> str:
+    """Neutralize spreadsheet formula prefixes in untrusted review text."""
+    stripped = value.lstrip()
+    if value.startswith(("=", "+", "-", "@")) or (
+        stripped and stripped[0] in {"=", "+", "-", "@"}
+    ):
+        return "'" + value
+    return value
 
-    The sheet intentionally contains store identifiers and display names so the
-    operator can inspect them outside the application. Callers must keep it on an
-    approved local surface; it should not be committed or published.
-    """
 
-    target = Path(path)
+def _review_target(
+    path: str | Path,
+    *,
+    allowed_dir: str | Path | None = None,
+    overwrite: bool = False,
+) -> Path:
+    target = Path(path).expanduser()
+    if not target.is_absolute():
+        target = Path.cwd() / target
+    target = target.resolve()
+    if allowed_dir is not None:
+        root = Path(allowed_dir).expanduser().resolve()
+        if target == root:
+            raise ReviewExportError("review destination must be a file below the review directory")
+        try:
+            target.relative_to(root)
+        except ValueError as error:
+            raise ReviewExportError(
+                f"review destination must be inside the review directory ({root})"
+            ) from error
+    if target.exists() and not overwrite:
+        raise FileExistsError("review destination already exists; refusing to overwrite")
+    return target
+
+
+def review_export_path(
+    path: str | Path,
+    *,
+    allowed_dir: str | Path | None = None,
+    overwrite: bool = False,
+) -> Path:
+    """Validate a review destination before any read or export work begins."""
+
+    return _review_target(path, allowed_dir=allowed_dir, overwrite=overwrite)
+
+
+def write_review_csv(
+    records: Sequence[BrandReviewRecord],
+    path: str | Path,
+    *,
+    allowed_dir: str | Path | None = None,
+    overwrite: bool = False,
+) -> Path:
+    """Write a UTF-8 CSV review sheet for local review."""
+
+    target = _review_target(path, allowed_dir=allowed_dir, overwrite=overwrite)
     target.parent.mkdir(parents=True, exist_ok=True)
     with target.open("w", encoding="utf-8-sig", newline="") as handle:
         writer = csv.DictWriter(handle, fieldnames=REVIEW_COLUMNS)
         writer.writeheader()
         for record in records:
-            writer.writerow(_csv_row(record))
+            safe_values = {
+                key: _safe_csv_value(value)
+                for key, value in _csv_row(record).items()
+            }
+            writer.writerow(safe_values)
     return target
 
 
@@ -290,10 +351,16 @@ def _html_table(records: Sequence[BrandReviewRecord]) -> str:
     return f"<table><thead>{header}</thead><tbody>{''.join(sketches)}</tbody></table>"
 
 
-def write_review_html(records: Sequence[BrandReviewRecord], path: str | Path) -> Path:
+def write_review_html(
+    records: Sequence[BrandReviewRecord],
+    path: str | Path,
+    *,
+    allowed_dir: str | Path | None = None,
+    overwrite: bool = False,
+) -> Path:
     """Write a self-contained, offline HTML review sheet."""
 
-    target = Path(path)
+    target = _review_target(path, allowed_dir=allowed_dir, overwrite=overwrite)
     target.parent.mkdir(parents=True, exist_ok=True)
     count = len(records)
     notice = (

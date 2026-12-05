@@ -22,6 +22,8 @@ from app.discovery.brand_review import (
     CATEGORY_MISMATCH,
     CATEGORY_UNKNOWN,
     REVIEW_COLUMNS,
+    BrandReviewRecord,
+    ReviewExportError,
     build_review_records,
     write_review_csv,
     write_review_html,
@@ -197,7 +199,8 @@ def test_package_cli_export_writes_review_without_row_output(
         "_scan_details",
         lambda radius_m: (summary, [store], [], matches, set(), set()),
     )
-    output = tmp_path / "review.csv"
+    output = tmp_path / "brand-review" / "review.csv"
+    monkeypatch.setattr(brand_scan, "_ROOT", tmp_path)
     monkeypatch.setattr(
         sys,
         "argv",
@@ -217,7 +220,66 @@ def test_package_cli_export_writes_review_without_row_output(
     assert "Starbucks" not in captured.out
 
 
-def test_html_export_is_offline_and_escapes_names(tmp_path: Path) -> None:
+def test_csv_export_refuses_overwrite_and_neutralizes_formulas(tmp_path: Path) -> None:
+    record = BrandReviewRecord(
+        review_id="BR-TEST",
+        brand_name="Starbucks",
+        store_id="0c9a8a6e-9b40-4d9e-9a96-3d2e6f8f9d71",
+        store_display_name="=HYPERLINK('http://example.test','evidence')",
+        matched_alias="Starbucks",
+        match_basis="token",
+        observed_service_category="카페",
+        expected_service_categories=("카페",),
+        category_state=CATEGORY_MATCH,
+        category_warning="",
+        ambiguous=False,
+        conflict=False,
+        dictionary_verification_status="UNVERIFIED",
+        dictionary_verification_note="",
+    )
+    output = tmp_path / "review.csv"
+
+    write_review_csv([record], output)
+    with output.open(encoding="utf-8-sig", newline="") as handle:
+        rows = list(csv.DictReader(handle))
+    assert not rows[0]["store_display_name"].startswith("=")
+    assert rows[0]["store_display_name"].startswith("'=")
+
+    try:
+        write_review_csv([record], output)
+    except FileExistsError:
+        pass
+    else:
+        raise AssertionError("existing review file was overwritten")
+
+
+def test_review_writer_refuses_path_outside_the_review_directory(tmp_path: Path) -> None:
+    record = BrandReviewRecord(
+        review_id="BR-TEST",
+        brand_name="Starbucks",
+        store_id="0c9a8a6e-9b40-4d9e-9a96-3d2e6f8f9d71",
+        store_display_name="Cafe",
+        matched_alias="Starbucks",
+        match_basis="token",
+        observed_service_category="카페",
+        expected_service_categories=("카페",),
+        category_state=CATEGORY_MATCH,
+        category_warning="",
+        ambiguous=False,
+        conflict=False,
+        dictionary_verification_status="UNVERIFIED",
+        dictionary_verification_note="",
+    )
+    try:
+        write_review_csv(
+            [record],
+            tmp_path / "outside.csv",
+            allowed_dir=tmp_path / "brand-review",
+        )
+    except ReviewExportError:
+        pass
+    else:
+        raise AssertionError("writer accepted a destination outside the review directory")
 
     dangerous = "<script>alert('x')</script>"
     store = _store("4a5b6c7d-8e9f-4a0b-8c1d-e2f3a4b5c6d7", dangerous, "카페")

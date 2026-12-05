@@ -32,7 +32,10 @@ from app.discovery.brand_candidates import (
 )
 from app.discovery.brand_dictionary import INITIAL_BRAND_DICTIONARY
 from app.discovery.brand_review import (
+    DATA_HANDLING_NOTICE,
+    ReviewExportError,
     build_review_records,
+    review_export_path,
     write_review_csv,
     write_review_html,
 )
@@ -216,11 +219,22 @@ def main() -> int:
         default="csv",
         help="review export format (default: csv)",
     )
+    parser.add_argument(
+        "--review-overwrite",
+        action="store_true",
+        help="replace an existing local review file",
+    )
     args = parser.parse_args()
 
     review_records = None
     try:
         if args.review_export:
+            export_path = review_export_path(
+                args.review_export,
+                allowed_dir=_ROOT / "brand-review",
+                overwrite=args.review_overwrite,
+            )
+            print(DATA_HANDLING_NOTICE, file=sys.stderr)
             (
                 summary,
                 service_rows,
@@ -236,13 +250,31 @@ def main() -> int:
                 ambiguous_store_ids=ambiguous_ids,
                 conflict_store_ids=conflict_ids,
             )
-            export_path = Path(args.review_export)
             if args.review_format == "html":
-                write_review_html(review_records, export_path)
+                write_review_html(
+                    review_records,
+                    export_path,
+                    allowed_dir=Path(_ROOT / "brand-review"),
+                    overwrite=args.review_overwrite,
+                )
             else:
-                write_review_csv(review_records, export_path)
+                write_review_csv(
+                    review_records,
+                    export_path,
+                    allowed_dir=Path(_ROOT / "brand-review"),
+                    overwrite=args.review_overwrite,
+                )
         else:
             summary = _scan(args.radius_m)
+    except FileExistsError:
+        print(
+            "already exists; refusing to overwrite review export",
+            file=sys.stderr,
+        )
+        return 2
+    except ReviewExportError as error:
+        print(f"review export rejected: {error}", file=sys.stderr)
+        return 2
     except (OSError, RuntimeError, SQLAlchemyError, ValueError):
         print(
             "brand scan failed: database access or configuration error",
