@@ -204,16 +204,17 @@ def rank_brand_candidates(
         candidate_ids: list[Any] = []
         for member in selected:
             candidate_ids.extend(member["store_ids"])
-        if len(selected) == 1:
-            store_ids: list[Any] = list(selected[0]["store_ids"])
-        else:
-            store_ids = sorted(len(member["store_ids"]) for member in selected)
+        store_ids: list[Any] = []
+        for store_id in candidate_ids:
+            if store_id not in store_ids:
+                store_ids.append(store_id)
+
         merged = {
             "canonical_brand": label,
             "normalized_name": list(selected[0]["tokens"]),
             "store_ids": store_ids,
             "candidate_ids": candidate_ids,
-            "store_count": max(len(member["store_ids"]) for member in selected),
+            "store_count": len(store_ids),
             "score": round(
                 sum(member["score"] for member in selected), 6
             ),
@@ -246,6 +247,166 @@ def rank_brand_candidates(
         sources = markers.get(id(item), [])
         item["merge_candidates"] = list(dict.fromkeys(sources))
     return ranked
+
+
+@dataclass(frozen=True, slots=True)
+class BrandDictionaryEntry:
+    """Operator-reviewed brand vocabulary; this is not proof of ownership."""
+
+    brand_name: str
+    aliases: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class BrandDictionaryMatch:
+    """One exact dictionary match for one store and one brand."""
+
+    store_id: str
+    store_name: str
+    brand_name: str
+    matched_alias: str
+
+
+@dataclass(frozen=True, slots=True)
+
+class StoreBrandDictionaryMatch:
+    """All distinct brand matches found for one store."""
+
+    store_id: str
+    store_name: str
+    matches: tuple[BrandDictionaryMatch, ...]
+    needs_operator_review: bool
+
+
+def _normalize_dictionary_text(raw_name: str) -> tuple[str, ...]:
+    normalized = unicodedata.normalize("NFKC", str(raw_name)).casefold()
+    token_text = re.sub(r"[^0-9a-z가-힣]+", " ", normalized)
+    return tuple(token for token in token_text.split() if token)
+
+
+def _name_variants(raw_name: str) -> tuple[set[tuple[str, ...]], set[str]]:
+    tokens = normalize_store_name(raw_name)
+    token_windows: set[tuple[str, ...]] = set()
+    compact_variants: set[str] = set()
+    for start in range(len(tokens)):
+        for end in range(start + 1, len(tokens) + 1):
+            window = tuple(tokens[start:end])
+            token_windows.add(window)
+            compact_variants.add("".join(window))
+    return token_windows, compact_variants
+
+
+def _coerce_brand_dictionary_entry(entry: Any) -> BrandDictionaryEntry | None:
+    if isinstance(entry, BrandDictionaryEntry):
+        name = entry.brand_name
+        aliases = entry.aliases
+    elif isinstance(entry, str):
+        name = entry
+        aliases = ()
+    elif isinstance(entry, Mapping):
+        name = (
+            entry.get("brand_name")
+            or entry.get("canonical_brand")
+            or entry.get("canonical_name")
+            or entry.get("name")
+        )
+        aliases = entry.get("aliases") or entry.get("alias_names") or ()
+    else:
+        return None
+
+    if name is None or not str(name).strip():
+        return None
+    if isinstance(aliases, str):
+        aliases = (aliases,)
+    return BrandDictionaryEntry(
+        brand_name=str(name).strip(),
+        aliases=tuple(
+            str(alias).strip()
+            for alias in aliases
+            if str(alias).strip() and str(alias).strip() != str(name).strip()
+        ),
+    )
+
+
+def find_brand_dictionary_matches(
+    stores: Sequence[Mapping[str, Any]],
+    brand_dictionary: Sequence[Any],
+) -> list[StoreBrandDictionaryMatch]:
+    """Match store names against an explicit operator-supplied dictionary.
+
+    Matching is exact at the normalized token or compact-text level. A mere
+    character substring is not accepted, so an alias such as ``카페`` does not
+    silently match ``카페루나``. Results are candidates for review only; the
+    function never merges stores or asserts a brand id.
+    """
+    brand_entries: list[BrandDictionaryEntry] = []
+    seen_brand_names: set[str] = set()
+    for raw_entry in brand_dictionary:
+        entry = _coerce_brand_dictionary_entry(raw_entry)
+        if entry is None:
+            raise ValueError("brand dictionary contains an invalid entry")
+        key = entry.brand_name.casefold()
+        if key in seen_brand_names:
+            continue
+        seen_brand_names.add(key)
+        brand_entries.append(entry)
+
+    results: list[StoreBrandDictionaryMatch] = []
+    for store in stores:
+        if not isinstance(store, Mapping):
+            continue
+        store_id_value = store.get("store_id", store.get("id"))
+        if store_id_value is None:
+            continue
+        store_name_value = (
+            store.get("display_name")
+            or store.get("name")
+            or store.get("canonical_name")
+        )
+        if store_name_value is None or not str(store_name_value).strip():
+            continue
+        store_name = str(store_name_value).strip()
+        token_windows, compact_variants = _name_variants(store_name)
+
+        matched_by_brand: dict[str, tuple[str, str]] = {}
+        for brand in brand_entries:
+            names = (brand.brand_name, *brand.aliases)
+            for alias in names:
+                alias_tokens = _normalize_dictionary_text(alias)
+                if not alias_tokens:
+                    continue
+                alias_compact = "".join(alias_tokens)
+                if (
+                    alias_tokens in token_windows
+                    or alias_compact in compact_variants
+                ):
+                    matched_by_brand.setdefault(
+                        brand.brand_name.casefold(),
+                        (brand.brand_name, str(alias).strip()),
+                    )
+
+        if not matched_by_brand:
+            continue
+        matches = tuple(
+            BrandDictionaryMatch(
+                store_id=str(store_id_value),
+                store_name=store_name,
+                brand_name=brand_name,
+                matched_alias=matched_alias,
+            )
+            for _, (brand_name, matched_alias) in sorted(
+                matched_by_brand.items(), key=lambda item: item[0]
+            )
+        )
+        results.append(
+            StoreBrandDictionaryMatch(
+                store_id=str(store_id_value),
+                store_name=store_name,
+                matches=matches,
+                needs_operator_review=len(matches) > 1,
+            )
+        )
+    return results
 
 
 def merge_brand_profiles(
@@ -358,15 +519,7 @@ class BrandCandidateExplorer:
                 CandidateGroup(
                     token=token,
                     store_ids=candidate_store_ids,
-                    backend_store_ids=tuple(
-                        sorted(
-                            {
-                                int(row.store_id)
-                                for row in candidate_rows
-                                if row.store_id.isdigit()
-                            }
-                        )
-                    ),
+                    backend_store_ids=candidate_store_ids,
                     counts=len(candidate_store_ids),
                     candidates=candidate_rows,
                     ambiguous=self._tokens_overlap(candidate_rows),

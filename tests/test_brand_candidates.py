@@ -2,6 +2,8 @@
 
 from app.discovery.brand_candidates import (
     BrandCandidateExplorer,
+    BrandDictionaryEntry,
+    find_brand_dictionary_matches,
     merge_brand_profiles,
     normalize_store_name,
     rank_brand_candidates,
@@ -60,9 +62,9 @@ def test_candidate_ranking_deduplicates_phonetics_and_conflicts():
     )
 
     by_guess = {candidate["canonical_brand"]: candidate for candidate in candidates}
-    assert by_guess["스타벅스"]["store_ids"] == [1, 2]
+    assert by_guess["스타벅스"]["store_ids"] == [101, 102, 103]
     assert by_guess["스타벅스"]["candidate_ids"] == [101, 102, 103]
-    assert by_guess["스타벅스"]["store_count"] == 2
+    assert by_guess["스타벅스"]["store_count"] == 3
     assert by_guess["스타벅스"]["conflict"] is False
     assert by_guess["카페루나"]["store_ids"] == [105, 106]
     assert by_guess["스타벅스/루나"]["merge_candidates"] == ["카페루나"]
@@ -103,6 +105,67 @@ def test_local_brand_label_never_purports_network_visibility():
     )[0]
     assert candidate["canonical_brand"] == "로컬브루"
     assert candidate["needs_operator_review"] is True
+
+
+def test_rank_preserves_exact_uuid_store_identifiers() -> None:
+    store_a = "0c9a8a6e-9b40-4d9e-9a96-3d2e6f8f9d71"
+    store_b = "f3a1c2d4-5e6f-4071-8293-a4b5c6d7e8f9"
+    candidate = rank_brand_candidates(
+        [
+            {
+                "normalized_name": ["starbucks", "서현동"],
+                "brand_guess": "스타벅스",
+                "store_ids": [store_a, store_b],
+                "score": 100,
+                "confidence": 0.5,
+            }
+        ]
+    )[0]
+    assert candidate["store_ids"] == [store_a, store_b]
+    assert candidate["candidate_ids"] == [store_a, store_b]
+    assert candidate["store_count"] == 2
+
+
+def test_single_store_alias_and_spacing_variant_is_reviewable():
+    store_uid = "0c9a8a6e-9b40-4d9e-9a96-3d2e6f8f9d71"
+    store = {
+        "store_id": store_uid,
+        "display_name": "카페 루나 서현",
+    }
+    brands = [BrandDictionaryEntry("카페루나")]
+
+    result = find_brand_dictionary_matches([store], brands)
+
+    assert len(result) == 1
+    assert result[0].store_id == store_uid
+    assert result[0].needs_operator_review is False
+    assert result[0].matches[0].brand_name == "카페루나"
+
+
+def test_multiple_dictionary_brands_require_operator_review():
+    store_uid = "1d4b7f2a-3c4d-4e5f-8a6b-7c8d9e0f1a2b"
+    store = {"store_id": store_uid, "name": "스타벅스 카페루나 서현"}
+    brands = [
+        BrandDictionaryEntry("스타벅스", ("스벅",)),
+        BrandDictionaryEntry("카페루나", ("Cafe Luna",)),
+    ]
+
+    result = find_brand_dictionary_matches([store], brands)
+
+    assert len(result) == 1
+    assert len(result[0].matches) == 2
+    assert result[0].needs_operator_review is True
+    assert [match.brand_name for match in result[0].matches] == [
+        "스타벅스",
+        "카페루나",
+    ]
+
+
+def test_partial_alias_is_not_mistaken_for_a_whole_token():
+    store = {"store_id": "store-1", "name": "카페루나 서현"}
+    brands = [BrandDictionaryEntry("카페")]
+
+    assert find_brand_dictionary_matches([store], brands) == []
 
 
 def test_radius_filter_uses_meter_geography_and_radius_value() -> None:
