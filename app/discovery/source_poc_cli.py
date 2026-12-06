@@ -17,6 +17,7 @@ from app.db import models
 from app.db.config import get_database_url
 from app.db.engine import create_db_engine
 from app.discovery import FetchedContent, SyntheticContentSource
+from app.discovery.live_source import collect_approved_live_source
 from app.discovery.source_poc import (
     PocError,
     collect_once,
@@ -141,6 +142,17 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="run the CLI path with an in-memory synthetic response; never real network",
     )
+
+    p = sub.add_parser("collect-live")
+    p.add_argument("--source-id", required=True)
+    p.add_argument("--worker-id", default="local-worker")
+    p.add_argument("--request-budget", type=int, default=20)
+    p.add_argument("--execution-key")
+    p.add_argument(
+        "--confirm-live-network",
+        action="store_true",
+        help="approve a real HTTP request for the reviewed source",
+    )
     return parser
 
 
@@ -237,6 +249,29 @@ class PocStore:
                 )
                 self._emit(plan)
                 return 0 if plan.allowed else 2
+
+            if args.command == "collect-live":
+                if not getattr(args, "confirm_live_network", False):
+                    self._emit(
+                        {
+                            "error": (
+                                "live network collection is disabled; "
+                                "pass --confirm-live-network to approve it"
+                            )
+                        }
+                    )
+                    return 2
+                result = collect_approved_live_source(
+                    self.session,
+                    source_id=args.source_id,
+                    worker_id=args.worker_id,
+                    request_budget=args.request_budget,
+                    execution_key=args.execution_key,
+                    confirmed_live_network=True,
+                )
+                self.session.commit()
+                self._emit(result)
+                return 0 if result.issues == () else 1
 
             if args.command == "collect-once":
                 if not getattr(args, "synthetic_fetcher", False):

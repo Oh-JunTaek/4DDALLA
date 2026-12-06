@@ -22,6 +22,7 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from urllib.parse import urljoin, urlsplit
 
+from app.discovery.http_budget import HttpBudget
 from app.discovery.providers import ProviderExecutionError
 from app.discovery.source_monitor import ContentFetchRequest, FetchedContent
 
@@ -124,6 +125,7 @@ class HttpContentFetcher:
         max_bytes: int = 2_000_000,
         max_decompressed_bytes: int = 5_000_000,
         allow_private_hosts: bool = False,
+        budget: HttpBudget | None = None,
         resolver: Resolver = _default_resolver,
     ) -> None:
         if max_redirects < 0:
@@ -140,10 +142,12 @@ class HttpContentFetcher:
         self.max_bytes = int(max_bytes)
         self.max_decompressed_bytes = int(max_decompressed_bytes)
         self.allow_private_hosts = bool(allow_private_hosts)
+        self.budget = budget
         self.resolver = resolver
 
     def fetch(self, request: ContentFetchRequest) -> FetchedContent:
         url = request.url
+        capacity = min(request.max_bytes, self.max_bytes)
         remaining_redirects = self.max_redirects
         remaining_requests = request.request_budget
         for _ in range(self.max_redirects + 1):
@@ -170,76 +174,91 @@ class HttpContentFetcher:
                     provider_id="http-transport",
                     error_code="transport.dns_unsafe",
                 )
-            connection = self._open(scheme, host, port, address)
+            # Reserve before opening the socket so an exhausted budget never issues a request.
+            budget_acquired = False
+            if self.budget is not None:
+                budget_acquired = self.budget.reserve()
+                if not budget_acquired:
+                    raise TransportError(
+                        "HTTP request budget exhausted",
+                        provider_id="http-transport",
+                        error_code="transport.request_budget",
+                        retryable=False,
+                    )
             try:
-                connection.request("GET", path, headers=self._request_headers())
-                response = connection.getresponse()
-                status = response.status
-                headers = response.getheaders()
-                if status in (301, 302, 303, 307, 308):
-                    location = response.getheader("Location")
-                    response.close()
-                    if not location:
+                connection = self._open(scheme, host, port, address)
+                try:
+                    connection.request("GET", path, headers=self._request_headers())
+                    response = connection.getresponse()
+                    status = response.status
+                    headers = response.getheaders()
+                    if status in (301, 302, 303, 307, 308):
+                        location = response.getheader("Location")
+                        response.close()
+                        if not location:
+                            raise TransportError(
+                                "redirect has no location",
+                                provider_id="http-transport",
+                                error_code="transport.redirect_invalid",
+                            )
+                        if remaining_redirects == 0:
+                            raise TransportError(
+                                "redirect budget exhausted",
+                                provider_id="http-transport",
+                                error_code="transport.redirect_limit",
+                            )
+                        url = urljoin(url, location)
+                        remaining_redirects -= 1
+                        continue
+                    if not 200 <= status < 300:
+                        response.close()
                         raise TransportError(
-                            "redirect has no location",
+                            "non-success HTTP status",
                             provider_id="http-transport",
-                            error_code="transport.redirect_invalid",
+                            error_code="transport.http_status",
+                            retryable=status == 429 or status >= 500,
+                            http_status=status,
                         )
-                    if remaining_redirects == 0:
+                    declared = self._content_length(headers)
+                    if declared is not None and declared > capacity:
+                        response.close()
                         raise TransportError(
-                            "redirect budget exhausted",
+                            "declared response too large",
                             provider_id="http-transport",
-                            error_code="transport.redirect_limit",
+                            error_code="transport.response_size",
                         )
-                    url = urljoin(url, location)
-                    remaining_redirects -= 1
-                    continue
-                if not 200 <= status < 300:
+                    payload = response.read(capacity + 1)
                     response.close()
-                    raise TransportError(
-                        "non-success HTTP status",
-                        provider_id="http-transport",
-                        error_code="transport.http_status",
-                        retryable=status == 429 or status >= 500,
+                    if len(payload) > capacity:
+                        raise TransportError(
+                            "response exceeds byte ceiling",
+                            provider_id="http-transport",
+                            error_code="transport.response_size",
+                        )
+                    decoded = self._decode_payload(headers, payload)
+                    if len(decoded) > self.max_decompressed_bytes:
+                        raise TransportError(
+                            "decompressed response too large",
+                            provider_id="http-transport",
+                            error_code="transport.response_size",
+                        )
+                    content_type = self._content_type(headers)
+                    if content_type is None:
+                        content_type = "text/plain"
+                    body = decoded.decode("utf-8", errors="replace")
+                    return FetchedContent(
+                        url=url,
+                        final_url=url,
                         http_status=status,
+                        content_type=content_type,
+                        body=body,
+                        content_length=len(decoded),
                     )
-                declared = self._content_length(headers)
-                if declared is not None and declared > request.max_bytes:
-                    response.close()
-                    raise TransportError(
-                        "declared response too large",
-                        provider_id="http-transport",
-                        error_code="transport.response_size",
-                    )
-                payload = response.read(request.max_bytes + 1)
-                response.close()
-                if len(payload) > request.max_bytes:
-                    raise TransportError(
-                        "response exceeds byte ceiling",
-                        provider_id="http-transport",
-                        error_code="transport.response_size",
-                    )
-                decoded = self._decode_payload(headers, payload)
-                if len(decoded) > self.max_decompressed_bytes:
-                    raise TransportError(
-                        "decompressed response too large",
-                        provider_id="http-transport",
-                        error_code="transport.response_size",
-                    )
-                content_type = self._content_type(headers)
-                if content_type is None:
-                    content_type = "text/plain"
-                body = decoded.decode("utf-8", errors="replace")
-                return FetchedContent(
-                    url=url,
-                    final_url=url,
-                    http_status=status,
-                    content_type=content_type,
-                    body=body,
-                    content_length=len(decoded),
-                )
+                finally:
+                    connection.close()
             finally:
-                connection.close()
+                if budget_acquired and self.budget is not None:
+                    self.budget.release()
         raise TransportError(
             "redirect loop",
             provider_id="http-transport",

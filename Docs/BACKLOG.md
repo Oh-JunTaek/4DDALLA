@@ -50,3 +50,4 @@
 참고(2026-12-05, BRAND-03B-PREP): 기존 review 산출물의 로컬 보호를 강화하고, 운영자 CSV 검수 결과를 읽기 전용으로 연결 계획으로 전환하는 기능을 추가했다. 기존 review 파일은 기본적으로 덮어쓰지 않으며 rand-review/ 밖으로는 내보내지 않는다. CSV formula prefix는 중화되고, 상세 생성 전 데이터 이용·처리 권한 확인 안내를 출력한다. 
 eview_links.py는 APPROVED 행의 필수 근거, 실제 store UUID 존재 여부, 동일 매장의 복수 브랜드 승인 충돌을 검증하며, 기존 stores.brand_id 연결은 변경하지 않고 계획에 반영한다. rand_review_plan.py는 읽기 전용 roll-back 트랜잭션에서 해당 판정을 수행하고 집계만 출력한다. 실제 DB 쓰기·마이그레이션·브랜드 등록·외부 수집·LLM·OCR은 없었다.
 
+- 2026-12-06, SOURCE-LIVE-01: added an explicit-approval live HTTP execution boundary (see Docs/SOURCE-LIVE-01.md); live collection remains opt-in and no real brand host was contacted.

@@ -8,7 +8,12 @@ import pytest
 
 from app.contracts.enums import PolicyPurpose
 from app.discovery import source_poc_cli as cli
-from app.discovery.source_poc import PurposeDecision, RegisteredSource, ReviewedSource
+from app.discovery.source_poc import (
+    CollectResult,
+    PurposeDecision,
+    RegisteredSource,
+    ReviewedSource,
+)
 
 
 class FakeSession:
@@ -150,3 +155,58 @@ def test_invalid_uuid_is_a_clear_cli_error(monkeypatch: pytest.MonkeyPatch) -> N
     session = _fake_session(monkeypatch)
     assert cli.main(["inspect", "--source-id", "not-a-uuid"]) == 2
     assert session.commits == 0
+
+
+def test_live_command_requires_explicit_network_approval(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    session = _fake_session(monkeypatch)
+    called = False
+
+    def unexpected(**kwargs: object) -> None:
+        nonlocal called
+        del kwargs
+        called = True
+
+    monkeypatch.setattr(cli, "collect_approved_live_source", unexpected)
+    assert cli.main(["collect-live", "--source-id", str(uuid4())]) == 2
+    assert called is False
+    assert session.commits == 0
+    assert session.closed
+
+
+def test_live_command_executes_after_confirmation(monkeypatch: pytest.MonkeyPatch) -> None:
+    session = _fake_session(monkeypatch)
+    seen: dict[str, object] = {}
+
+    def fake_collect(_session: object, **kwargs: object) -> CollectResult:
+        seen.update(kwargs)
+        return CollectResult(
+            job_id="job",
+            status="SUCCESS",
+            version_id="version",
+            extraction_job_id=None,
+            issues=(),
+        )
+
+    monkeypatch.setattr(cli, "collect_approved_live_source", fake_collect)
+    assert (
+        cli.main(
+            [
+                "collect-live",
+                "--source-id",
+                str(uuid4()),
+                "--worker-id",
+                "operator",
+                "--request-budget",
+                "2",
+                "--confirm-live-network",
+            ]
+        )
+        == 0
+    )
+    assert seen["confirmed_live_network"] is True
+    assert seen["worker_id"] == "operator"
+    assert seen["request_budget"] == 2
+    assert session.commits == 1
+    assert session.closed

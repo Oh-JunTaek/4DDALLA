@@ -14,6 +14,7 @@ from typing import Any
 
 import pytest
 
+from app.discovery.http_budget import HttpBudget
 from app.discovery.http_transport import HttpContentFetcher, TransportError
 from app.discovery.source_monitor import ContentFetchRequest
 
@@ -209,3 +210,60 @@ def test_gzip_response_is_transparently_decoded(local_server: tuple[str, int]) -
     )
     assert content.body == "compressed synthetic body"
     assert content.content_length == len("compressed synthetic body")
+
+
+def test_transport_size_cap_applies_to_body_and_decompression(local_server: tuple[str, int]) -> None:
+    host, port = local_server
+    fetcher = _fetcher(host, port, max_decompressed_bytes=8)
+    with pytest.raises(TransportError) as excinfo:
+        fetcher.fetch(
+            ContentFetchRequest(
+                url=f"http://{host}:{port}/gzip",
+                method="GET",
+                max_bytes=1_000,
+            )
+        )
+    assert excinfo.value.error_code == "transport.response_size"
+
+
+def test_transport_max_bytes_cannot_be_widened_by_request(local_server: tuple[str, int]) -> None:
+    host, port = local_server
+    fetcher = _fetcher(host, port, max_bytes=8)
+    with pytest.raises(TransportError) as excinfo:
+        fetcher.fetch(
+            ContentFetchRequest(
+                url=f"http://{host}:{port}/ok",
+                method="GET",
+                max_bytes=1_000,
+            )
+        )
+    assert excinfo.value.error_code == "transport.response_size"
+
+
+def test_budget_counts_every_redirect_attempt(local_server: tuple[str, int]) -> None:
+    host, port = local_server
+    budget = HttpBudget(total_calls=2, max_calls_per_second=100.0)
+    fetcher = HttpContentFetcher(
+        allowed_hosts={host},
+        allowed_ports={port},
+        allow_private_hosts=True,
+        max_redirects=3,
+        budget=budget,
+    )
+    fetcher.fetch(
+        ContentFetchRequest(
+            url=f"http://{host}:{port}/redirect",
+            method="HTML",
+            request_budget=3,
+        )
+    )
+    assert budget.used == 2
+    with pytest.raises(TransportError) as excinfo:
+        fetcher.fetch(
+            ContentFetchRequest(
+                url=f"http://{host}:{port}/ok",
+                method="HTML",
+                request_budget=3,
+            )
+        )
+    assert excinfo.value.error_code == "transport.request_budget"
