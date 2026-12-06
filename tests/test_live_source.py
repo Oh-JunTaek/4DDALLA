@@ -158,16 +158,28 @@ def test_ready_source_receives_live_limits_and_default_budget(
     monkeypatch.setattr("app.discovery.live_source.inspect_source", ready)
     monkeypatch.setattr("app.discovery.live_source.collect_once", fake_collect_once)
 
+    builder_calls: list[str] = []
+
+    def fake_fetcher_builder(url: str, budget: HttpBudget) -> object:
+        builder_calls.append(url)
+        assert budget.total == LIVE_MAX_REQUEST_ATTEMPTS
+        assert budget.max_concurrent == 1
+        return object()
+
+    monkeypatch.setattr(
+        "app.discovery.live_source.build_http_fetcher", fake_fetcher_builder
+    )
+
     result = collect_approved_live_source(
         object(),  # type: ignore[arg-type]
         source_id=str(uuid4()),
         worker_id="operator",
         request_budget=2,
         confirmed_live_network=True,
-        fetcher=object(),  # type: ignore[arg-type]
     )
 
     assert result.status == "SUCCESS"
+    assert builder_calls == ["https://www.gong-cha.co.kr/brand/content/eventlist"]
     assert calls["request_budget"] == 2
     assert calls["max_content_bytes"] == 1_000_000
     assert calls["worker_id"] == "operator"

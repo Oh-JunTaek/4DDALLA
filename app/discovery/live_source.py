@@ -14,7 +14,6 @@ explicit design change because retries must consume the same budget.
 
 from __future__ import annotations
 
-from typing import Any
 from urllib.parse import urlsplit
 from uuid import UUID
 
@@ -89,7 +88,6 @@ def collect_approved_live_source(
     request_budget: int = LIVE_MAX_REQUEST_ATTEMPTS,
     execution_key: str | None = None,
     confirmed_live_network: bool = False,
-    fetcher: Any | None = None,
 ) -> CollectResult:
     """Collect one registered review-approved source through the live network.
 
@@ -126,8 +124,7 @@ def collect_approved_live_source(
         max_calls_per_second=LIVE_REQUESTS_PER_SECOND,
         max_concurrent=LIVE_MAX_CONCURRENT_REQUESTS,
     )
-    if fetcher is None:
-        fetcher = build_http_fetcher(source.url, active_budget)
+    fetcher = build_http_fetcher(source.url, active_budget)
 
     return collect_once(
         session,
