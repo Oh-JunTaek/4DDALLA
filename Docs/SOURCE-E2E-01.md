@@ -62,6 +62,7 @@ All commands ran in `C:\Users\wns53\Documents\GitHub\4DDALLA` with the repositor
 | `python -m pytest tests/test_source_poc.py -v` (with `DATABASE_URL` → test DB) | `7 passed` (4 pre-existing DB-gated tests + 3 new acceptance tests) |
 | `python -m pytest tests/test_live_source.py tests/test_source_poc_cli.py tests/test_http_transport.py tests/test_http_budget.py -q` | `38 passed` (37 before + 1 new HTTPS test) |
 | `python -m pytest -q` (no `DATABASE_URL`, DB-free default) | `565 passed, 45 skipped, 1 warning` in 36.5 s; warning is the pre-existing Starlette/HTTPX deprecation, not a failure |
+| GitHub Actions `ci` workflow (push to `develop`, run `47812466408`) | `completed` / `success` on commit `20a0206d5d391d8e08016b78319fde81d6b7f05c` |
 | `python -m ruff check .` | `All checks passed!` |
 | `python -m py_compile` on changed files | OK |
 | `git diff --check` | clean (no whitespace errors) |
