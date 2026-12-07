@@ -128,6 +128,36 @@ def test_missing_storage_permission_stops_before_fetching(
         )
 
 
+def test_live_collection_requires_tls_before_any_fetcher(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def approved(_session: object, **_kwargs: object) -> InspectedSource:
+        return InspectedSource(
+            source_id=str(uuid4()),
+            url="http://www.example.test/offer",
+            channel_type="official_homepage",
+            method="HTML",
+            identity_status="VERIFIED",
+            collection_permission="ALLOWED",
+            purposes=(),
+            missing=(),
+        )
+
+    def network_fetcher(*_args: object) -> None:
+        raise AssertionError("HTTPS refusal must happen before fetcher construction")
+
+    monkeypatch.setattr("app.discovery.live_source.inspect_source", approved)
+    monkeypatch.setattr("app.discovery.live_source.build_http_fetcher", network_fetcher)
+
+    with pytest.raises(LiveCollectionError, match="https"):
+        collect_approved_live_source(
+            object(),  # type: ignore[arg-type]
+            source_id=str(uuid4()),
+            worker_id="operator",
+            confirmed_live_network=True,
+        )
+
+
 def test_ready_source_receives_live_limits_and_default_budget(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

@@ -3,16 +3,19 @@
 from __future__ import annotations
 
 import os
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.contracts.enums import PolicyPurpose
 from app.db import models
 from app.db.engine import create_db_engine
 from app.discovery import FetchedContent, SyntheticContentSource
+from app.discovery.providers import ProviderExecutionError
 from app.discovery.source_poc import (
+    PocError,
     collect_once,
     dry_run,
     inspect_source,
@@ -32,6 +35,44 @@ def _seed(session: Session) -> models.Brand:
     session.add(brand)
     session.flush()
     return brand
+
+
+def _source_version_count(session: Session, source_id: str) -> int:
+    return (
+        session.scalar(
+            select(func.count())
+            .select_from(models.ContentVersion)
+            .join(
+                models.SourceContent,
+                models.ContentVersion.source_content_id == models.SourceContent.id,
+            )
+            .where(models.SourceContent.source_id == UUID(source_id))
+        )
+        or 0
+    )
+
+
+def _latest_version(session: Session, source_id: str) -> models.ContentVersion | None:
+    return session.scalar(
+        select(models.ContentVersion)
+        .join(
+            models.SourceContent,
+            models.ContentVersion.source_content_id == models.SourceContent.id,
+        )
+        .where(models.SourceContent.source_id == UUID(source_id))
+        .order_by(models.ContentVersion.version_number.desc())
+        .limit(1)
+    )
+
+
+class _FailingSyntheticSource:
+    def fetch(self, request: object) -> object:
+        raise ProviderExecutionError(
+            "synthetic upstream unavailable",
+            provider_id="synthetic-content",
+            error_code="transport.unavailable",
+            retryable=False,
+        )
 
 
 @pytest.mark.skipif(not DATABASE_URL, reason="DATABASE_URL not set (live tier)")
@@ -238,6 +279,170 @@ def test_missing_explicit_purposes_do_not_change_existing_state() -> None:
             "collection_purpose_missing",
             "storage_purpose_missing",
         )
+    finally:
+        session.rollback()
+        session.close()
+        engine.dispose()
+
+
+@pytest.mark.skipif(not DATABASE_URL, reason="DATABASE_URL not set (live tier)")
+def test_collection_is_blocked_when_the_storage_purpose_is_missing() -> None:
+    engine = create_db_engine(DATABASE_URL)
+    session = Session(engine)
+    try:
+        brand = _seed(session)
+        registered = register_source(
+            session,
+            url=URL_A,
+            channel_type="official_homepage",
+            brand_id=str(brand.id),
+        )
+        review_source(
+            session,
+            source_id=registered.source_id,
+            verified=True,
+            collection_permission="ALLOWED",
+            purposes=("COLLECTION",),
+            evidence_ref="storage-purpose-block",
+        )
+        fetcher = SyntheticContentSource(
+            [
+                FetchedContent(
+                    url=URL_A,
+                    content_type="text/html",
+                    body="<main><h1>Not Collected</h1></main>",
+                )
+            ]
+        )
+        with pytest.raises(PocError, match="source is not ready"):
+            collect_once(
+                session,
+                source_id=registered.source_id,
+                worker_id="blocked-worker",
+                fetcher=fetcher,
+            )
+        assert _source_version_count(session, registered.source_id) == 0
+        jobs = session.scalar(select(func.count()).select_from(models.CollectionJob))
+        assert jobs == 0
+    finally:
+        session.rollback()
+        session.close()
+        engine.dispose()
+
+
+@pytest.mark.skipif(not DATABASE_URL, reason="DATABASE_URL not set (live tier)")
+def test_failed_refetch_preserves_the_existing_content_version() -> None:
+    retry_url = "https://example.invalid/synthetic-retry"
+    engine = create_db_engine(DATABASE_URL)
+    session = Session(engine)
+    try:
+        brand = _seed(session)
+        registered = register_source(
+            session,
+            url=retry_url,
+            channel_type="official_homepage",
+            brand_id=str(brand.id),
+        )
+        review_source(
+            session,
+            source_id=registered.source_id,
+            verified=True,
+            collection_permission="ALLOWED",
+            purposes=("COLLECTION", "STORAGE"),
+            evidence_ref="retry-test",
+        )
+        body = "<main><h1>Synthetic Latte</h1><p>First, single cup</p></main>"
+        first = collect_once(
+            session,
+            source_id=registered.source_id,
+            worker_id="retry-worker",
+            request_budget=1,
+            fetcher=SyntheticContentSource(
+                [FetchedContent(url=retry_url, content_type="text/html", body=body)]
+            ),
+        )
+        assert first.status == "SUCCESS"
+        assert first.version_id is not None
+        stable_hash = _latest_version(session, registered.source_id).content_hash
+
+        failed = collect_once(
+            session,
+            source_id=registered.source_id,
+            worker_id="retry-worker",
+            execution_key="retry-round",
+            request_budget=1,
+            fetcher=_FailingSyntheticSource(),
+        )
+        assert failed.status == "FAILED"
+        assert failed.issues == ("transport.unavailable",)
+        assert failed.version_id is None
+        assert failed.extraction_job_id is None
+        assert _source_version_count(session, registered.source_id) == 1
+        assert (
+            _latest_version(session, registered.source_id).content_hash == stable_hash
+        )
+        block = session.scalar(
+            select(models.ContentBlock.block_text).where(
+                models.ContentBlock.content_version_id
+                == _latest_version(session, registered.source_id).id
+            )
+        )
+        assert block == body
+        job = session.get(models.CollectionJob, UUID(failed.job_id))
+        assert job is not None
+        assert job.status == "FAILED"
+        assert job.last_error_code == "transport.unavailable"
+    finally:
+        session.rollback()
+        session.close()
+        engine.dispose()
+
+
+@pytest.mark.skipif(not DATABASE_URL, reason="DATABASE_URL not set (live tier)")
+def test_unsupported_response_format_creates_no_version() -> None:
+    media_url = "https://example.invalid/synthetic-pdf"
+    engine = create_db_engine(DATABASE_URL)
+    session = Session(engine)
+    try:
+        brand = _seed(session)
+        registered = register_source(
+            session,
+            url=media_url,
+            channel_type="official_homepage",
+            brand_id=str(brand.id),
+        )
+        review_source(
+            session,
+            source_id=registered.source_id,
+            verified=True,
+            collection_permission="ALLOWED",
+            purposes=("COLLECTION", "STORAGE"),
+            evidence_ref="format-test",
+        )
+        result = collect_once(
+            session,
+            source_id=registered.source_id,
+            worker_id="format-worker",
+            request_budget=1,
+            fetcher=SyntheticContentSource(
+                [
+                    FetchedContent(
+                        url=media_url,
+                        content_type="application/pdf",
+                        body="%PDF-1.4 synthetic payload",
+                    )
+                ]
+            ),
+        )
+        assert result.status == "FAILED"
+        assert result.issues == ("monitor.content_type",)
+        assert result.version_id is None
+        assert result.extraction_job_id is None
+        assert _source_version_count(session, registered.source_id) == 0
+        job = session.get(models.CollectionJob, UUID(result.job_id))
+        assert job is not None
+        assert job.status == "FAILED"
+        assert job.last_error_code == "collection.monitor_failed"
     finally:
         session.rollback()
         session.close()

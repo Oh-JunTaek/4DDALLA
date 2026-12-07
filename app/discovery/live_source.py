@@ -118,6 +118,10 @@ def collect_approved_live_source(
         raise LiveCollectionError(
             "live source is not ready: " + ", ".join(source.missing)
         )
+    if urlsplit(source.url).scheme.casefold() != "https":
+        raise LiveCollectionError(
+            "live collection requires an https:// registered source URL"
+        )
 
     active_budget = HttpBudget(
         total_calls=LIVE_MAX_REQUEST_ATTEMPTS,

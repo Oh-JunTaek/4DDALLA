@@ -16,7 +16,8 @@ A new module, `app/discovery/live_source.py`, owns the approval and transport se
 - `collect_approved_live_source` returns a structured error unless `confirmed_live_network=True` is supplied. The CLI surface exposes this as `--confirm-live-network`.
 - The source must already have `SourceIdentityStatus.VERIFIED`, `CollectionPermissionStatus.ALLOWED`, `COLLECTION`, and `STORAGE` purpose decisions. `inspect_source` performs that gate; `collect_once` repeats its checks before claiming the job.
 - The fetcher host and port are derived from the registered source's canonical URL; the CLI does not let an operator choose an arbitrary host.
-- The source URL must pass `url_safety_issue`, must not embed credentials, and must use port 80 or 443. The transport's redirect revalidation prevents a redirect from silently widening that approval.
+- The source URL must pass `url_safety_issue`, must not embed credentials, and must use port 80 or 443; the transport's redirect revalidation prevents a redirect from silently widening that approval. The operator-facing live command additionally requires `https://`; a plain-HTTP URL is refused before any fetcher is built, while the lower-level transport keeps port 80 for the loopback test servers.
+
 - A shared `HttpBudget(total_calls=20, max_calls_per_second=1.0, max_concurrent=1)` is attached to the fetcher. The transport reserves one slot immediately before each HTTP attempt (initial request and every redirect) and releases it after the attempt; an exhausted or unavailable slot returns `transport.request_budget`.
 - The fetcher uses `max_bytes=1_000_000` and `max_decompressed_bytes=1_000_000`. `collect_once` also passes `max_content_bytes=1_000_000` so the compressed request cap stays explicit.
 - There is no retry loop. Transport status `429` and 5xx responses may be marked retryable, but the live command does not retry them; one failure breaks the run and is recorded as a job failure.
@@ -50,8 +51,8 @@ The `--request-budget` value is one bounded fetch's initial request plus redirec
 
 The implementation was checked with:
 
-- `python -m pytest tests/test_live_source.py tests/test_source_poc_cli.py tests/test_http_transport.py tests/test_http_budget.py -q` → `37 passed`.
-- `python -m pytest -q` → `564 passed, 42 skipped` (DB-gated tests not executed).
+- `python -m pytest tests/test_live_source.py tests/test_source_poc_cli.py tests/test_http_transport.py tests/test_http_budget.py -q` → `38 passed`.
+- `python -m pytest -q` → `565 passed, 45 skipped` (DB-gated tests not executed; the PostgreSQL-backed acceptance run is recorded in `Docs/SOURCE-E2E-01.md`).
 - `python -m ruff check .` → all checks passed.
 - `python -m py_compile` on the changed Python files.
 - `git diff --check`.
@@ -61,13 +62,14 @@ The test suite covers:
 
 - network-disabled default;
 - explicit approval gating before any fetcher construction;
+- HTTPS-only refusal of a plain-HTTP source URL before fetcher construction;
 - source not ready / missing storage permission prevents the fetch;
 - host/port pinning and endpoint limits;
 - real HTTP redirection and per-attempt budget accounting using a loopback test server;
 - compressed-body and decompressed-body ceilings;
 - DNS rebinding/private-address rejection and redirect host rejection in the existing transport tests.
 
-No real Gong Cha, Hollys, or KFC URL was requested. No test creates a source, brand, or review decision. There are no database-write tests in this ticket.
+No real Gong Cha, Hollys, or KFC URL was requested. No test creates a source, brand, or review decision. There are no database-write tests in this ticket; database-backed acceptance of the collection boundary is documented separately in `Docs/SOURCE-E2E-01.md`.
 
 ## Known limits
 
