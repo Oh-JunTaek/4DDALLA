@@ -46,6 +46,14 @@ class _Handler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(body)
             return
+        if self.path == "/document":
+            body = b"%PDF-1.4 synthetic document"
+            self.send_response(200)
+            self.send_header("Content-Type", "application/pdf")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         if self.path == "/gzip":
             body = gzip.compress(b"compressed synthetic body")
             self.send_response(200)
@@ -177,6 +185,19 @@ def test_redirect_to_disallowed_host_is_rejected(local_server: tuple[str, int]) 
     assert excinfo.value.error_code == "transport.host_not_allowed"
 
 
+def test_response_size_ceiling_is_enforced(local_server: tuple[str, int]) -> None:
+    host, port = local_server
+    with pytest.raises(TransportError) as excinfo:
+        _fetcher(host, port).fetch(
+            ContentFetchRequest(
+                url=f"http://{host}:{port}/too-large",
+                method="GET",
+                max_bytes=8,
+            )
+        )
+    assert excinfo.value.error_code == "transport.response_size"
+
+
 def test_dns_rebinding_to_loopback_is_rejected_without_private_opt_in() -> None:
     fetcher = HttpContentFetcher(
         allowed_hosts={"example.test"},
@@ -190,17 +211,31 @@ def test_dns_rebinding_to_loopback_is_rejected_without_private_opt_in() -> None:
     assert excinfo.value.error_code == "transport.dns_unsafe"
 
 
-def test_response_size_ceiling_is_enforced(local_server: tuple[str, int]) -> None:
+def test_https_policy_rejects_non_https_reads(local_server: tuple[str, int]) -> None:
     host, port = local_server
+    fetcher = _fetcher(host, port, require_https=True)
     with pytest.raises(TransportError) as excinfo:
-        _fetcher(host, port).fetch(
+        fetcher.fetch(
             ContentFetchRequest(
-                url=f"http://{host}:{port}/too-large",
+                url=f"http://{host}:{port}/redirect",
                 method="GET",
-                max_bytes=8,
+                request_budget=2,
             )
         )
-    assert excinfo.value.error_code == "transport.response_size"
+    assert excinfo.value.error_code == "transport.url_unsafe"
+
+
+def test_allowed_content_types_are_enforced_before_read(local_server: tuple[str, int]) -> None:
+    host, port = local_server
+    fetcher = _fetcher(host, port, allowed_content_types=("text/html",))
+    with pytest.raises(TransportError) as excinfo:
+        fetcher.fetch(
+            ContentFetchRequest(
+                url=f"http://{host}:{port}/document",
+                method="GET",
+            )
+        )
+    assert excinfo.value.error_code == "transport.content_type"
 
 
 def test_gzip_response_is_transparently_decoded(local_server: tuple[str, int]) -> None:

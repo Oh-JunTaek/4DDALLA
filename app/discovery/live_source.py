@@ -14,6 +14,7 @@ explicit design change because retries must consume the same budget.
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from urllib.parse import urlsplit
 from uuid import UUID
 
@@ -22,6 +23,7 @@ from sqlalchemy.orm import Session
 from app.discovery.http_budget import HttpBudget
 from app.discovery.http_transport import HttpContentFetcher
 from app.discovery.source_discovery import url_safety_issue
+from app.discovery.source_monitor import SUPPORTED_CONTENT_TYPES
 from app.discovery.source_poc import (
     CollectResult,
     PocError,
@@ -47,7 +49,9 @@ def _validate_live_url(url: str) -> tuple[str, int]:
     """Return the exact host and port a live fetch may use for *url*.
 
     Redirects are still constrained by the transport's allow-list; they are not
-    a mechanism for expanding the approval to a second host.
+    a mechanism for expanding the approval to a second host. The transport is
+    additionally built with ``require_https`` so a redirect cannot downgrade the
+    operator's live request to cleartext HTTP.
     """
     try:
         parsed = urlsplit(url)
@@ -67,7 +71,13 @@ def _validate_live_url(url: str) -> tuple[str, int]:
     return host.rstrip(".").casefold(), port
 
 
-def build_http_fetcher(source_url: str, budget: HttpBudget) -> HttpContentFetcher:
+def build_http_fetcher(
+    source_url: str,
+    budget: HttpBudget,
+    *,
+    require_https: bool = True,
+    allowed_content_types: Iterable[str] | None = tuple(SUPPORTED_CONTENT_TYPES),
+) -> HttpContentFetcher:
     """Build the concrete live fetcher for one already-authorised source URL."""
     host, port = _validate_live_url(source_url)
     return HttpContentFetcher(
@@ -77,6 +87,8 @@ def build_http_fetcher(source_url: str, budget: HttpBudget) -> HttpContentFetche
         max_bytes=LIVE_MAX_RESPONSE_BYTES,
         max_decompressed_bytes=LIVE_MAX_RESPONSE_BYTES,
         budget=budget,
+        require_https=require_https,
+        allowed_content_types=allowed_content_types,
     )
 
 

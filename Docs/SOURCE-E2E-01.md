@@ -1,13 +1,13 @@
 # SOURCE-E2E-01 — PostgreSQL acceptance for the source collection entry path
 
-- Status: completed (2026-12-07). No migration, no production behaviour change beyond the HTTPS boundary hardening recorded below, and no live upstream request.
+- Status: completed (2026-12-07; extended by SOURCE-E2E-FINAL). No migration, no live upstream request, and no production behaviour change beyond the two safety checks recorded below. The acceptance database was reused rather than recreated.
 - Base branch: `develop` at `adfddad863ab8aa3eaf7dcc5ad16047f0681a87a` (SOURCE-LIVE-01 head at the start of this ticket).
 - Base Alembic revision: `009` (`009_source_access_and_checkpoint_assets`).
 - Related: `Docs/SOURCE-LIVE-01.md`, `Docs/SOURCE-POC-02-PREP.md`, `Docs/DATA_MODEL.md`.
 
 ## Purpose
 
-SOURCE-LIVE-01 added the operator-facing live collection boundary; its command-level tests were network-free. SOURCE-E2E-01 supplies the missing PostgreSQL-backed acceptance for the local source-collection entry point (`collect_once`) and confirms the surrounding gates against a real PostGIS database. It exercises the composition that the unit tests deliberately stubbed: source registration → review/purpose grant → dry-run → job claim → collection worker → immutable content version → `promotion.extract` handoff, plus the negative paths for permission denial, failed refresh, and unsupported response format.
+SOURCE-LIVE-01 added the operator-facing live collection boundary; its command-level tests were network-free. SOURCE-E2E-01 supplies the missing PostgreSQL-backed acceptance for the local source-collection entry point (`collect_once`) and confirms the surrounding gates against a real PostGIS database. It exercises the composition that the unit tests deliberately stubbed: source registration → review/purpose grant → dry-run → job claim → collection worker → immutable content version → `promotion.extract` handoff, plus the negative paths for permission denial, failed refresh, and unsupported response format. The follow-up adds a second collection round with different `execution_key` values to prove that unchanged content is merged into the existing version and does not enqueue a second extraction job; it also closes two live-transport gaps: HTTPS on every hop, and content-type filtering before any body is read.
 
 The acceptance database is a separate, disposable database. It is never the development database and never mutates the development schema or data. No production source, family website, or external API was contacted.
 
@@ -21,7 +21,7 @@ The acceptance database is a separate, disposable database. It is never the deve
 
 ## Acceptance scenarios
 
-Seven DB-backed tests were executed with `DATABASE_URL` pointed at the test database. Each test opens a fresh engine and session, seeds synthetic brands/sources, and rolls back; no test writes to the development database.
+Eight DB-backed tests were executed with `DATABASE_URL` pointed at the test database. Each test opens a fresh engine and session, seeds synthetic brands/sources, and rolls back; no test writes to the development database.
 
 | # | Test | Expected, asserted |
 |---|------|--------------------|
@@ -32,26 +32,22 @@ Seven DB-backed tests were executed with `DATABASE_URL` pointed at the test data
 | 5 | `test_collection_is_blocked_when_the_storage_purpose_is_missing` | Review with only `COLLECTION` makes `collect_once` raise `PocError("source is not ready …")`; no `ContentVersion` and no `CollectionJob` row is created (refusal happens before claim/persist). |
 | 6 | `test_failed_refetch_preserves_the_existing_content_version` | First round succeeds and writes version 1; a second round (distinct execution key) with a failing fetcher returns `FAILED` / `transport.unavailable`; version count stays 1 with the same `content_hash` and block text; the new job is `FAILED` with `last_error_code="transport.unavailable"`; no extraction job is queued. |
 | 7 | `test_unsupported_response_format_creates_no_version` | A synthetic `application/pdf` response is rejected by the monitor (`monitor.content_type`), `collect_once` returns `FAILED`, no `ContentVersion`/`SourceContent` is created, and the job is `FAILED` with `last_error_code = "collection.monitor_failed"`; no extraction job is enqueued. |
+| 8 | `test_duplicate_collection_reuses_existing_version` | The same synthetic body is collected twice under distinct `execution_key` values (`duplicate-round-1`, `duplicate-round-2`). First round is `SUCCESS`; second is `UNCHANGED`; exactly one `ContentVersion` remains (same id, `version_number=1`, same `content_hash` and block text); exactly one `promotion.extract` job exists (same idempotency key `extraction:<version id>`); the second monitor job is `SUCCEEDED` with no error code. |
 
-Additional boundary checks came from the existing suites without new production code:
+Boundary checks beyond the database scenarios:
 
 - `tests/test_source_monitor.py::test_content_size_and_type_fail_closed` already asserts that a binary payload (`image/png`) fails closed with `monitor.content_type`; scenario 7 confirms the same gate through the full `collect_once` path.
-- `tests/test_live_source.py::test_live_collection_requires_tls_before_any_fetcher` (new) confirms `collect_approved_live_source` refuses a registered `http://` URL with `LiveCollectionError` **before** the fetcher factory is called. The lower-level transport still accepts port 80; `tests/test_http_transport.py` continues to use a loopback HTTP server, so the test path was not removed.
+- `tests/test_live_source.py::test_live_collection_requires_tls_before_any_fetcher` (earlier ticket) confirms `collect_approved_live_source` refuses a registered `http://` URL before any fetcher is constructed.
+- `tests/test_live_source.py::test_builder_pins_the_registered_host_and_endpoint_limits` also asserts that the live builder attaches `require_https=True` and the `SUPPORTED_CONTENT_TYPES` allow-list to the fetcher it returns.
 
 ## Boundary hardening
 
-The only production change in this ticket is one guard in `app/discovery/live_source.py`: after inspection passes the readiness gate and before the budget/fetcher is created, `collect_approved_live_source` rejects any non-`https` source URL:
+Two additional controls were added without a redesign of the HTTP engine:
 
-```python
-if urlsplit(source.url).scheme.casefold() != "https":
-    raise LiveCollectionError(
-        "live collection requires an https:// registered source URL"
-    )
-```
+1. **HTTPS on every validated hop.** `HttpContentFetcher` gained an opt-in `require_https: bool = False` flag. In `_validated_target`, any request scheme other than `https` raises `TransportError` with `transport.url_unsafe` before DNS resolution or connection. The live builder `build_http_fetcher` defaults the flag to `True`, so both the registered URL and every redirect target must remain HTTPS. The generic transport and every existing loopback test leave the flag off, preserving HTTP test-server compatibility.
+2. **Content-type allow-list before body read.** `HttpContentFetcher` gained an optional `allowed_content_types: Iterable[str] | None` constructor argument, normalised to a lowercase `frozenset`. When a value is supplied, the fetcher computes the media type from the response headers immediately after the success-status check and before reading any payload; an unlisted type raises `TransportError("response content type is not permitted", error_code="transport.content_type")`. The live builder defaults the allow-list to `tuple(SUPPORTED_CONTENT_TYPES)` from `SourceMonitor`, so unsupported payloads are rejected inside the transport rather than downloaded and inspected later. A missing `Content-Type` header is not rejected here; it continues through the monitor's existing `text/plain` fallback.
 
-Rationale: the live path is an outbound fetch of third-party content; the previous contract allowed `http` on port 80 for the reusable transport (and its loopback tests). Requiring TLS at the operator boundary narrows the data-exposure surface without removing the transport capability. This is a deliberate tighten, not a silent exception: `build_http_fetcher` and the HTTP transport behavior are unchanged, so existing network tests and synthetic collectors keep working.
-
-This boundary does not replace the existing checks in `inspect_source` (officiality, collection permission, URL safety, purpose resolution) or in `SourceMonitor` (method, content type, size, redirect destination).
+The guard order in live collection remains: approval flag → request-budget validation → `inspect_source` readiness (identity, collection permission, purposes) → HTTPS gate → budget allocation → fetcher construction → `collect_once` claim. The HTTPS redirection check is enforced by the transport because the fetcher, not the command, follows redirects.
 
 ## Verification commands and results
 
@@ -59,15 +55,15 @@ All commands ran in `C:\Users\wns53\Documents\GitHub\4DDALLA` with the repositor
 
 | Command | Result |
 |---------|--------|
-| `python -m pytest tests/test_source_poc.py -v` (with `DATABASE_URL` → test DB) | `7 passed` (4 pre-existing DB-gated tests + 3 new acceptance tests) |
-| `python -m pytest tests/test_live_source.py tests/test_source_poc_cli.py tests/test_http_transport.py tests/test_http_budget.py -q` | `38 passed` (37 before + 1 new HTTPS test) |
-| `python -m pytest -q` (no `DATABASE_URL`, DB-free default) | `565 passed, 45 skipped, 1 warning` in 36.5 s; warning is the pre-existing Starlette/HTTPX deprecation, not a failure |
+| `python -m pytest tests/test_source_poc.py -v` (with `DATABASE_URL` → test DB) | `8 passed` (4 pre-existing DB-gated tests + 4 new acceptance tests, including the duplicate-round case) |
+| `python -m pytest tests/test_live_source.py tests/test_source_poc_cli.py tests/test_http_transport.py tests/test_http_budget.py -q` | `40 passed` (38 before the follow-up; 2 new transport tests: allow-list rejection and HTTPS-policy enforcement; the live-boundary test was extended rather than duplicated) |
+| `python -m pytest -q` (no `DATABASE_URL`, DB-free default) | `567 passed, 46 skipped, 1 warning` in 37.3 s; warning is the pre-existing Starlette/HTTPX deprecation, not a failure |
 | GitHub Actions `ci` workflow (push to `develop`, run `47812466408`) | `completed` / `success` on commit `20a0206d5d391d8e08016b78319fde81d6b7f05c` |
 | `python -m ruff check .` | `All checks passed!` |
 | `python -m py_compile` on changed files | OK |
 | `git diff --check` | clean (no whitespace errors) |
 
-The database suite was run against `ddalla_e2e_test` at revision 009; the same seven tests satisfy the pre-existing `skipif(not DATABASE_URL)` marker, so a database-free CI run skips them by design and does not count them as passing.
+The database suite was run against `ddalla_e2e_test` at revision 009; the same eight tests satisfy the pre-existing `skipif(not DATABASE_URL)` marker, so a database-free CI run skips them by design and does not count them as passing. The follow-up phase reused the same database; no migration was applied.
 
 ## Security and data rights
 
@@ -81,6 +77,6 @@ The database suite was run against `ddalla_e2e_test` at revision 009; the same s
 ## Known limitations
 
 - The acceptance run validates the local orchestration path with a synthetic fetcher; it does not validate a real third-party page body, ROAS, crawl policy, or content-provider terms. Those remain out of scope and require separate approval.
-- `test_live_source.py` and `test_http_transport.py` continue to exercise the loopback HTTP transport; the HTTPS rule applies only to the operator live path.
+- `test_live_source.py` and `test_http_transport.py` continue to exercise the loopback HTTP transport; the HTTPS rule applies only to the operator live path and uses the same validation for redirect hops.
 - The `source_contents` unique constraint is still not URL-unique when `external_content_id` is NULL; acceptance does not add such a constraint.
 - The DB tier remains `skipif(not DATABASE_URL)` deliberately; a CI job without a disposable PostgreSQL URL skips these tests rather than implying they passed.

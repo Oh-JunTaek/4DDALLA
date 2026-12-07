@@ -19,6 +19,7 @@ from app.discovery.live_source import (
     build_http_fetcher,
     collect_approved_live_source,
 )
+from app.discovery.source_monitor import SUPPORTED_CONTENT_TYPES
 from app.discovery.source_poc import CollectResult, InspectedSource
 
 
@@ -52,6 +53,8 @@ def test_builder_pins_the_registered_host_and_endpoint_limits() -> None:
     assert fetcher.max_bytes == 1_000_000
     assert fetcher.max_decompressed_bytes == 1_000_000
     assert fetcher.max_redirects == 3
+    assert fetcher.require_https is True
+    assert fetcher.allowed_content_types == frozenset(SUPPORTED_CONTENT_TYPES)
 
 
 def test_builder_pins_default_port_on_http() -> None:

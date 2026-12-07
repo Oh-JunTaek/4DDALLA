@@ -126,12 +126,16 @@ class HttpContentFetcher:
         max_decompressed_bytes: int = 5_000_000,
         allow_private_hosts: bool = False,
         budget: HttpBudget | None = None,
+        require_https: bool = False,
+        allowed_content_types: Iterable[str] | None = None,
         resolver: Resolver = _default_resolver,
     ) -> None:
         if max_redirects < 0:
             raise ValueError("max_redirects must not be negative")
         if max_bytes <= 0 or max_decompressed_bytes <= 0:
             raise ValueError("response limits must be positive")
+        if allowed_content_types is not None and not allowed_content_types:
+            raise ValueError("content type allow-list must not be empty")
         self.allowed_hosts = frozenset(
             str(host).casefold().rstrip(".") for host in allowed_hosts
         )
@@ -143,6 +147,15 @@ class HttpContentFetcher:
         self.max_decompressed_bytes = int(max_decompressed_bytes)
         self.allow_private_hosts = bool(allow_private_hosts)
         self.budget = budget
+        self.require_https = bool(require_https)
+        self.allowed_content_types = (
+            frozenset(
+                str(media_type).casefold().split(";", 1)[0].strip()
+                for media_type in allowed_content_types
+            )
+            if allowed_content_types is not None
+            else None
+        )
         self.resolver = resolver
 
     def fetch(self, request: ContentFetchRequest) -> FetchedContent:
@@ -219,6 +232,19 @@ class HttpContentFetcher:
                             retryable=status == 429 or status >= 500,
                             http_status=status,
                         )
+                    media_type = self._content_type(headers)
+                    if (
+                        media_type is not None
+                        and self.allowed_content_types is not None
+                        and media_type not in self.allowed_content_types
+                    ):
+                        response.close()
+                        raise TransportError(
+                            "response content type is not permitted",
+                            provider_id="http-transport",
+                            error_code="transport.content_type",
+                            retryable=False,
+                        )
                     declared = self._content_length(headers)
                     if declared is not None and declared > capacity:
                         response.close()
@@ -279,6 +305,12 @@ class HttpContentFetcher:
         if scheme not in ("http", "https"):
             raise TransportError(
                 "unsupported scheme",
+                provider_id="http-transport",
+                error_code="transport.url_unsafe",
+            )
+        if self.require_https and scheme != "https":
+            raise TransportError(
+                "this transport requires HTTPS for every request",
                 provider_id="http-transport",
                 error_code="transport.url_unsafe",
             )
