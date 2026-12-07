@@ -58,7 +58,8 @@ All commands ran in `C:\Users\wns53\Documents\GitHub\4DDALLA` with the repositor
 | `python -m pytest tests/test_source_poc.py -v` (with `DATABASE_URL` → test DB) | `8 passed` (4 pre-existing DB-gated tests + 4 new acceptance tests, including the duplicate-round case) |
 | `python -m pytest tests/test_live_source.py tests/test_source_poc_cli.py tests/test_http_transport.py tests/test_http_budget.py -q` | `40 passed` (38 before the follow-up; 2 new transport tests: allow-list rejection and HTTPS-policy enforcement; the live-boundary test was extended rather than duplicated) |
 | `python -m pytest -q` (no `DATABASE_URL`, DB-free default) | `567 passed, 46 skipped, 1 warning` in 37.3 s; warning is the pre-existing Starlette/HTTPX deprecation, not a failure |
-| GitHub Actions `ci` workflow (push to `develop`, run `47812466408`) | `completed` / `success` on commit `20a0206d5d391d8e08016b78319fde81d6b7f05c` |
+| GitHub Actions `ci` workflow (previous push, run `47812466408`) | `completed` / `success` on commit `20a0206d5d391d8e08016b78319fde81d6b7f05c` |
+| GitHub Actions `ci` workflow (this follow-up, run `47820487312`) | `completed` / `success` on commit `0fe75521994914cebd21cee5cf3c5838bf6fc695` |
 | `python -m ruff check .` | `All checks passed!` |
 | `python -m py_compile` on changed files | OK |
 | `git diff --check` | clean (no whitespace errors) |
