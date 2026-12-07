@@ -8,7 +8,9 @@
 - Python 3.11 (baseline: 3.11.9)
 - Node 24 (baseline: 24.21.0); engine requirements of the pinned tools: Vite 8.3.8 `^20.19.0 || >=22.12.0`, Vitest 5.1.0 `^22.12.0 || ^24.0.0 || >=26.0.0`
 - Git 2.55+ (repo workflow: `main` = 승인된 안정 기준선, `develop` = 개발 - `AGENTS.md`)
-- No external API keys; default test suite is DB-free; DB-dependent checks are explicit (see Verify below).
+- 설계 기준선 정적 분석: 이 로컬 개발 환경에서 `python -m pip check`는 `No broken requirements found.`로 통과했고, 체크섬 검사나 새로 추가된 런타임 의존성은 없었다.
+- 현재 확인되지 않은 별도 실험 도구(`rapidocr*` 계열 등)는 일반 런타임의 필수 요소가 아니므로 이 문서에 의존성을 추가하지 않고, 사용하는 경우에만 해당 선택 스택을 별도 venv에 두는 방식을 유지한다.
+- Apple Silicon(macOS) 이전 시 호스트 도구 설치·경로는 `Docs/MACOS_SETUP.md`를 별도로 따른다. 이 문서의 Windows 경로·PowerShell 예시는 Apple Silicon에 그대로 적용하지 않는다.
 
 ## Verified local environment (ENV-01, 2026-12-03)
 

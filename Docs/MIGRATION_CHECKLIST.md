@@ -50,15 +50,16 @@ Docker 볼륨 디렉터리 복사는 컨테이너 파일시스템 버전과 결�
 ### 4.2 덤프 생성 (Windows)
 
 ```bash
-docker exec -i 4ddalla-db pg_dump -U <POSTGRES_USER> -d 4ddalla -Fc > 4ddalla.dump
+docker exec 4ddalla-db pg_dump -U <POSTGRES_USER> -d 4ddalla -Fc -f /tmp/4ddalla.dump
+docker cp 4ddalla-db:/tmp/4ddalla.dump .
 ```
 
-dump 파일에는 스키마와 데이터가 함께 들어간다. 파일 크기가 크면 `target` 대신 로컬·LAN 전송을 사용한다. `--create` 옵션은 생략한다.
+덤프 파일은 스키마와 데이터를 함께 담는다. `--create`는 생략해 대상 DB 이름을 직접 지정할 수 있게 둔다. PowerShell에서는 외부 리다이렉션 대신 위처럼 컨테이너 내부 임시 파일로 먼저 쓴 뒤 `docker cp`로 가져오는 방식을 권장한다.
 
 복원 전 무결성 확인:
 
 ```bash
-docker exec -i 4ddalla-db pg_restore -l 4ddalla.dump > /dev/null   # 목록 구조만 확인용 예시
+docker exec 4ddalla-db pg_restore -l /tmp/4ddalla.dump   # archive 구조/개체만 나열
 ```
 
 ### 4.3 Mac에서 읽기 (Docker 새로 기동 후)
@@ -66,8 +67,9 @@ docker exec -i 4ddalla-db pg_restore -l 4ddalla.dump > /dev/null   # 목록 구�
 ```bash
 docker compose -f docker/compose.yaml up -d db
 docker cp 4ddalla.dump 4ddalla-db:/tmp/4ddalla.dump
-docker exec -i 4ddalla-db pg_restore -U <POSTGRES_USER> -d 4ddalla --clean --if-exists 4ddalla.dump
+docker exec -i 4ddalla-db pg_restore -U <POSTGRES_USER> -d 4ddalla --clean --if-exists /tmp/4ddalla.dump
 ```
+
 
 - `--clean`은 대상 DB에 이미 객체가 있는 경우에 테이블을 대체하므로, **빈 새 DB에서만 사용한다**. 기존 DB에 덮어쓰는 옵션은 사용하지 않는다.
 - 복원 후 기본 검증(예: 테이블 개수, Alembic 리비전)은 아래 5절의 절차와 동일하게 수행한다.
